@@ -1,0 +1,11 @@
+{
+  "urls": [
+    ["agentruntime_edge/__init__.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/__init__.py"],
+    ["agentruntime_edge/core.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/core.py"],
+    ["agentruntime_edge/edge.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/edge.py"],
+    ["agentruntime_edge/tls.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/tls.py"],
+    ["agentruntime_edge/ws.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/ws.py"]
+  ],
+  "deps": [],
+  "version": "0.1.0"
+}
