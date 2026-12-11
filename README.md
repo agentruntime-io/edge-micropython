@@ -162,6 +162,7 @@ unix port, with both repositories side by side:
 git clone https://github.com/agentruntime-io/edge-arduino ../edge-arduino
 scripts/run-conformance.sh                       # quick run, about a minute (needs Go and micropython on PATH)
 MICROPYTHON=python3 scripts/run-conformance.sh   # the same on CPython
+RELIABILITY=1 scripts/run-conformance.sh         # the reliability checks RC1-RC10, about 5 minutes; TLS=1 for wss://
 ```
 
 To test a board against it: `go run . -quick -addr 0.0.0.0:8787` in `conformance/`, then set `TEST_SERVER` in the
@@ -181,9 +182,12 @@ To build the unix port: clone [micropython](https://github.com/micropython/micro
 ## What has not been checked
 
 - Nothing has run on an ESP32 or a Pico W yet: memory use (TLS plus the heap on an ESP32 without PSRAM), TLS inside
-  asyncio on those ports, `ntptime` at boot, and the example's pins and button are untested.
-- The full one-hour conformance soak, and the live validation case against `router.agentruntime.io` with a real
-  endpoint, have not been run.
+  asyncio on those ports, `ntptime` at boot, littlefs behaviour on a power cut during a write, and the example's pins
+  and button are untested. On the 32-bit unix port the package takes about 52 KB of heap when imported from `.mpy`
+  files (56 KB from source), and a full journal and outbox (16 + 32 + 64 records, default sizes) about 25 KB more.
+- The full one-hour conformance soak, the one-hour reliability outage (`-outage 1h`; the quick run uses 2 minutes),
+  and the live validation case against `router.agentruntime.io` with a real endpoint, have not been run.
+- `sleep()` and `idle()` (sleepy devices) are not in this library.
 - MQTT transport (planned as a second transport class) is not built yet.
 
 ## Porting

@@ -5,6 +5,8 @@
 # and close control frames, fragment reassembly and a receive size cap. Runs on MicroPython and CPython asyncio.
 import asyncio
 import binascii
+import socket  # noqa: F401 - asyncio.open_connection() imports socket on every call; already loaded, that is a
+# sys.modules hit instead of a sys.path search on the file system (seconds per connection on a slow or busy one)
 
 try:
     from os import urandom

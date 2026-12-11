@@ -88,6 +88,9 @@ class Edge(Core):
                     left = self._wait_ms - ticks_diff(ticks_ms(), self._phase_at)
                     if left <= 0:
                         break
+                    if self._queue:
+                        await self._service()  # commands received before a drop still run (their epoch is current)
+                        continue
                     await _sleep_ms(left if left < 200 else 200)  # short naps, so stop() and set_key() take effect
                 if self._phase != core._WAITING:
                     continue

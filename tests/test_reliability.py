@@ -230,7 +230,7 @@ def test_journal_stages_ack_and_replay_after_restart():
     assert f[2] == {"v": 2, "type": "ack", "id": "j1", "status": "done", "result": {"n": 1}, "recorded": True}
     saved = json.loads(open(d + "/j0").read())
     assert saved["st"] == "d" and saved["seq"] == 1 and saved["gen"] == 1 and saved["r"] == {"n": 1}
-    assert saved["c"] == "dev/dispense"
+    assert saved["k"] == "dev/dispense"
     # the same id after a restart: answered from the journal, not run again
     e2, r2, box2, calls2 = restart(e, d)
     assert e2.boot == 2
@@ -310,6 +310,61 @@ def test_drop_at_a_boundary_acks_on_the_new_connection():
         assert len(a) == 1 and a[0]["id"] == "j1" and a[0]["recorded"] is True, (point, a)
 
 
+def test_commands_received_before_a_drop_still_run():
+    e, r, box, calls = make()
+    e._on_text(cmd("a", 1))
+    e._on_text(cmd("b", 2))
+    e._drop()  # both are queued; their epoch is still the latest one
+    service(e)
+    assert len(calls) == 2 and box.take() == []
+    e._start_attempt()
+    e._on_open(box)
+    box.take()
+    e._on_text(cmd("c", 3, epoch=2))  # before this connection's welcome: refused
+    e._on_text(welcome(epoch=2))
+    acks = box.take("ack")
+    assert [a["id"] for a in acks] == ["a", "b"]  # flushed right after the welcome
+    service(e)
+    assert box.take()[0]["code"] == "stale_session" and len(calls) == 2
+
+
+def test_full_queue_refuses_journal_busy():
+    e, r, box, calls = make()
+    for i in range(16):
+        e._on_text(cmd("v%d" % i, i + 1))
+    e._on_text(cmd("j", 30, journal=True))
+    e._on_text(cmd("v", 31))
+    f = box.take()
+    assert f[0]["type"] == "error" and f[0]["code"] == "journal_busy" and f[1]["error"] == "busy"
+
+
+def test_rewelcome_resends_and_record_errors():
+    e, r, box, _ = make()
+    r.emit_nowait("ping_ram")
+    r.emit_nowait("ping_ram")
+    ev = box.take("event")
+    assert len(ev) == 2
+    e._on_text(welcome(epoch=2))  # same socket, new session: records in flight go again
+    assert [x["id"] for x in box.take("event")] == [x["id"] for x in ev]
+    e._on_text(json.dumps({"v": 2, "type": "error", "id": ev[0]["id"], "code": "invalid_event"}))
+    assert len(e._outbox.recs) == 1  # a non-transient error about a record is final
+
+
+def test_failed_persist_gives_its_hseq_back_and_store_recovers():
+    d = new_dir()
+    st = FaultStore(d)
+    e, r, box, _ = make(store=st, ready=False)
+    e._begin()
+    st.fail = ("o",)
+    assert r.emit_nowait("keep") == core.STORAGE_FAILED
+    assert "storage_failed" in e.storage_health()["degraded"]
+    st.fail = ()
+    advance(60000)
+    assert "storage_failed" not in e.storage_health()["degraded"]
+    assert r.emit_nowait("ping_ram") == core.BUFFERED_VOLATILE
+    assert [x[2] for x in e._outbox.recs] == [1]  # hseq 1 again: no false gap
+
+
 def test_eviction_journal_full_retire_and_stale_duplicate():
     d = new_dir()
     e, r, box, calls = make(store=d, slots=4)
@@ -362,7 +417,7 @@ def test_reservation_refusals_and_write_failures():
     assert "storage_failed" in e.storage_health()["degraded"]
     # while the store is failed, journal-tracked commands are refused before anything is written
     st.fail = ()
-    e._store_failed = False
+    e._fail_at = None
     # outcome write fails after the action: the true ack, recorded false; after a restart: interrupted
     real = st.write
     n = [0]

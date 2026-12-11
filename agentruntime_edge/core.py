@@ -52,6 +52,8 @@ REPLAY_PER_SECOND = 20  # records emitted before the connection's welcome
 REPLAY_BURST = 50
 EVENT_WINDOW = 8  # unacked records in flight
 RESEND_MS = 30000  # an unacked record with no answer is sent again
+SEND_MARGIN = 500  # milli-tokens kept back when sending records: the platform counts by arrival time, so a record
+                   # sent exactly at the limit could arrive "early" after network or scheduling jitter
 STATE_INTERVAL_MS = 1000  # per resource
 BACKOFF_MIN_MS = 1000
 BACKOFF_MAX_MS = 60000
@@ -69,6 +71,7 @@ WRITE_BUDGET_PER_HOUR = 1200  # flash writes (file store); journal-tracked comma
 WRITE_BUDGET_BURST = 60
 HEALTH_INTERVAL_MS = 300000  # health frames at most every 5 minutes...
 HEALTH_CHANGE_MS = 10000  # ...and soon (10 s apart at most) when the degraded list changes
+STORE_RECOVER_MS = 60000  # the store counts as failed for 60 s after a failed write
 
 # Status values passed to on_status, the same names as the Arduino library's edgeStatusName().
 CONNECTING = "connecting"  # a connection attempt started
@@ -236,9 +239,10 @@ class Bucket:
         self._refill()
         return self.units // self.per_ms
 
-    def take(self, n=1):
+    def take(self, n=1, margin=0):
+        """Takes n tokens when n + margin (in milli-tokens / 1000) are there."""
         self._refill()
-        if self.units < n * self.per_ms:
+        if self.units < n * self.per_ms + margin * self.per_ms // 1000:
             return False
         self.units -= n * self.per_ms
         return True
@@ -486,7 +490,8 @@ class Core:
         self._journal = None
         self._outbox = None
         self._budget = Bucket(WRITE_BUDGET_PER_HOUR, WRITE_BUDGET_BURST, 3600000)
-        self._store_failed = False  # a write of the journal or a counter failed (storage_failed)
+        self._store_dead = False  # the store could not be opened this boot
+        self._fail_at = None  # when a journal or counter write last failed (unhealthy for 60 s after it)
         self._write_failures = 0
         self._gen = 0  # the generation ids use (control's, from welcome)
         self._boot = 0
@@ -500,13 +505,14 @@ class Core:
         self._last_rx = 0
         self._close_reason = ""
         self._hint_ms = None  # close server_shutdown: reconnect after exactly this long
-        self._queue = []  # (command dict, received at)
+        self._queue = []  # (command dict, received at, received after this connection's welcome)
+        self._conn_welcomed = False  # the current connection has had its welcome
         self._accepted = {}
         self._pending = {}
         self._unavailable = {}
         self._welcomed = False  # a welcome arrived since run() started
         self._welcomes = 0  # welcomes so far: records made before the current one are replayed
-        self._epoch = None  # the current session's epoch (from its welcome); None before it
+        self._epoch = None  # the epoch of the latest welcome; kept across a drop until the next welcome
         self._seq_seen = 0  # highest command seq seen this boot
         self._latest = {}  # "resource/command" -> highest admitted seq (latest-wins)
         self._running = None  # id of the command whose handler is running
@@ -567,7 +573,8 @@ class Core:
         self._latest = {}
         self._hseq = 0
         self._gen = 0
-        self._store_failed = False
+        self._fail_at = None
+        self._store_dead = False
         return done
 
     @property
@@ -781,7 +788,7 @@ class Core:
         h["dropped_total"] = ob.dropped_total
         h["fallbacks_total"] = ob.fallbacks_total
         h["write_failures"] = self._write_failures + ob.write_failures
-        if self._store_failed or ob.failed:
+        if self._unhealthy():
             deg.append("storage_failed")
         if ob.n_ram >= ob.ram_n or (ob.pers_n and ob.n_pers >= ob.pers_n):
             deg.append("outbox_full")
@@ -821,12 +828,12 @@ class Core:
                             self._latest[k] = seq
             if boot is None:  # the store cannot be used this boot: behave like a board without one
                 self._logf("storage failed; no journal and no persistent outbox this boot")
-                self._store_failed = True
+                self._store_dead = True
                 self._write_failures += 1
                 self._store = st = MemoryStore()
         if self._journal is None:
             self._boot = (random32() & 0x7FFFFFFF) or 1
-        self._outbox = _ob.Outbox(st, self._new_id, self._budget, ram_n, ram_b, pers_n)
+        self._outbox = _ob.Outbox(st, self._new_id, self._budget, ram_n, ram_b, pers_n, self._undo_id)
         self._outbox.boot = self._boot
         if st.persistent:
             self._outbox.load()
@@ -834,6 +841,10 @@ class Core:
     def _new_id(self):
         self._hseq += 1
         return self._gen, self._boot, self._hseq
+
+    def _undo_id(self, h):
+        if h == self._hseq:
+            self._hseq -= 1
 
     def _keep(self, kind, res, ev, rest, persistent, fallback, overflow, max_age):
         self._open()
@@ -882,8 +893,19 @@ class Core:
                 self._write_failed()
 
     def _write_failed(self):
-        self._store_failed = True
+        self._fail_at = ticks_ms()
         self._write_failures += 1
+
+    def _unhealthy(self):
+        """storage_failed: the store is unusable this boot, or a write failed less than 60 s ago (and none has
+        succeeded since)."""
+        if self._store_dead:
+            return True
+        now = ticks_ms()
+        for at in (self._fail_at, self._outbox.fail_at if self._outbox is not None else None):
+            if at is not None and ticks_diff(now, at) < STORE_RECOVER_MS:
+                return True
+        return False
 
     # -- driven by the connection (edge.py) ------------------------------------------------------------------------
 
@@ -906,7 +928,6 @@ class Core:
             self._status(INVALID_CAPABILITIES, err)
             return False
         self._set_phase(_CONNECTING)
-        self._queue = []
         self._status(CONNECTING)
         return True
 
@@ -935,7 +956,7 @@ class Core:
         self._last_rx = self._phase_at
         self._close_reason = ""
         self._hint_ms = None
-        self._epoch = None
+        self._conn_welcomed = False
         self._status(CONNECTED)
         if not self._send(self._hello()):
             self._drop()
@@ -947,8 +968,9 @@ class Core:
         if self._phase not in (_CONNECTING, _HELLO, _READY):
             return
         self._tx = None
-        self._queue = []
-        self._epoch = None
+        self._conn_welcomed = False
+        # Commands already received still run while their epoch is the latest one; their answers wait for the next
+        # welcome (8.5, 12.1 row "3 drop").
         if self._outbox is not None:
             self._outbox.unsend()
         if http_status == 401:
@@ -995,9 +1017,9 @@ class Core:
     async def _service(self):
         """Runs queued commands, applies desired state, sends due state, outbox records and health. Commands run
         here, not in the reader, so handlers may emit events and report state."""
-        while self._queue and self._phase in (_HELLO, _READY):
-            d, received_at = self._queue.pop(0)
-            await self._handle_command(d, received_at)
+        while self._queue and self._phase in (_WAITING, _CONNECTING, _HELLO, _READY):
+            d, received_at, ok_conn = self._queue.pop(0)
+            await self._handle_command(d, received_at, ok_conn)
         await self._apply_desired()
         self._flush_states(False)
         self._housekeeping()
@@ -1047,9 +1069,12 @@ class Core:
             if len(self._queue) >= MAX_QUEUED_COMMANDS:
                 cid = d.get("id")
                 if isinstance(cid, str) and cid:
-                    self._send(dumps({"v": 2, "type": "ack", "id": cid, "status": "failed", "error": "busy"}))
+                    if d.get("journal") is True:
+                        self._refuse(cid, "journal_busy", "too many commands waiting")
+                    else:
+                        self._send(dumps({"v": 2, "type": "ack", "id": cid, "status": "failed", "error": "busy"}))
                 return
-            self._queue.append((d, now))
+            self._queue.append((d, now, self._conn_welcomed))
         elif t == "event_ack":
             ob = self._outbox
             ids = d.get("ids")
@@ -1080,14 +1105,18 @@ class Core:
             code = d.get("code")
             code = code if isinstance(code, str) else ""
             rid = d.get("id")
-            if isinstance(rid, str) and code in _TRANSIENT_RECORD_ERRORS and self._outbox is not None:
-                rec = self._outbox.find(rid)
-                if rec is not None:
+            rec = self._outbox.find(rid) if isinstance(rid, str) and self._outbox is not None else None
+            if rec is not None:
+                if code in _TRANSIENT_RECORD_ERRORS:
                     # Transient: keep the record and send it again after the pause.
                     rec[_ob.R_SENT] = None
                     wait = _int(d.get("retry_after_ms")) or 1000
                     self._out_pause = (now, min(wait, 60000))
-                    return
+                else:
+                    self._logf("record %s refused: %s", rid, code)
+                    self._outbox.ack(rid)  # any other error about a record is final
+                    self._pump()
+                return
             self._logf("server error %s: %s", code or "?", d.get("message") or "")
             self._status(SERVER_ERROR, code)
         elif t == "close":
@@ -1101,7 +1130,7 @@ class Core:
                 self._close_transport()
                 self._tx = None
                 self._queue = []
-                self._epoch = None
+                self._conn_welcomed = False
                 self._outbox.unsend()
                 self._phase = _REVOKED
                 self._revoked_key = self._key
@@ -1119,7 +1148,11 @@ class Core:
         self._pending = p if isinstance(p, dict) else {}
         self._unavailable = u if isinstance(u, dict) else {}
         # A new session: commands of the old epoch still queued are refused stale_session when their turn comes.
-        self._epoch = _int(d.get("epoch"))
+        epoch = _int(d.get("epoch"))
+        if self._phase == _READY and epoch != self._epoch and self._outbox is not None:
+            self._outbox.unsend()  # a re-welcome on the same socket: records in flight are sent again
+        self._epoch = epoch
+        self._conn_welcomed = True
         gen = _int(d.get("generation"))
         if gen is not None and gen > 0 and gen != self._gen:
             self._adopt_generation(gen)
@@ -1175,7 +1208,7 @@ class Core:
 
     # -- commands --------------------------------------------------------------------------------------------------
 
-    async def _handle_command(self, d, received_at):
+    async def _handle_command(self, d, received_at, ok_conn=True):
         """The receive path (4.4): epoch, admission deadline, dedupe, replay protection, latest-wins, journal
         reservation, then the run. Everything up to the handler call is synchronous, so a session change (welcome,
         close) can never interleave with an admission; a handler that awaits is reconciled, not cancelled: it
@@ -1183,8 +1216,11 @@ class Core:
         cid = d.get("id")
         if not isinstance(cid, str) or not cid:
             return  # cannot answer without an id
+        jt = d.get("journal") is True
+        if jt:
+            self._fault(3, d)
         epoch = _int(d.get("epoch"))
-        if self._phase != _READY or self._epoch is None or epoch != self._epoch:
+        if not ok_conn or self._epoch is None or epoch != self._epoch:
             return self._refuse(cid, "stale_session", "the command is for another session")
         ttl = d.get("ttl_ms")
         if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ticks_diff(ticks_ms(), received_at) >= ttl:
@@ -1196,7 +1232,6 @@ class Core:
             a["error"] = "unknown_resource"
             return self._send_ack(dumps(a))
         seq = _int(d.get("seq")) or 0
-        jt = d.get("journal") is True
         j = self._journal if jt else None
         if j is not None:
             i = j.find(cid)
@@ -1205,7 +1240,7 @@ class Core:
         else:
             stored = r._find_answer(cid)
             if stored is not None:
-                return self._send(stored[:-1] + ',"replayed":true}')  # a repeated id: the first answer, not run
+                return self._send_ack(stored[:-1] + ',"replayed":true}')  # a repeated id: the first answer
         if j is not None and seq <= j.hwm():
             return self._refuse(cid, "stale_command", "the command is older than the journal's high-water mark")
         name = d.get("command")
@@ -1223,25 +1258,24 @@ class Core:
             return self._send_ack(frame)
         slot = -1
         if jt:
-            if j is None or self._store_failed:
+            if j is None or self._unhealthy():
                 return self._refuse(cid, "storage_failed", "no working journal on this device")
             slot = j.pick()
             if slot < 0:
                 return self._refuse(cid, "journal_full", "every journal slot holds an unresolved command")
             if not self._budget.take(2):
                 return self._refuse(cid, "journal_busy", "the flash write budget is spent; try later")
-            self._fault(3, d)
             self._send(dumps({"v": 2, "type": "stage", "id": cid, "stage": "received"}))
             if not j.write_intent(slot, cid, seq, key):
                 self._write_failed()
                 return self._refuse(cid, "storage_failed", "the journal write failed")
+            self._fail_at = None
             self._fault(4, d)
             self._send(dumps({"v": 2, "type": "stage", "id": cid, "stage": "executing"}))
-        else:
-            self._fault(3, d)
         if seq > self._latest.get(key, 0):
             self._latest[key] = seq
-        self._fault(5, d)
+        if jt:
+            self._fault(5, d)
         self._running = cid
         try:
             res = c.handler(args if args is not None else {})
@@ -1257,7 +1291,8 @@ class Core:
             a["status"] = "failed"
             a["error"] = str(e) or "failed"
         self._running = None
-        self._fault(6, d)
+        if jt:
+            self._fault(6, d)
         try:
             frame = dumps(a)
         except Exception:
@@ -1275,7 +1310,9 @@ class Core:
             done = a["status"] == "done"
             recorded = j.write_outcome(slot, "d" if done else "f", dumps(a["result"]) if done else None,
                                        None if done else a["error"])
-            if not recorded:
+            if recorded:
+                self._fail_at = None
+            else:
                 self._write_failed()  # the entry stays executing: interrupted after a restart, never "failed"
             self._fault(7, d)
             frame = frame[:-1] + ',"recorded":%s}' % ("true" if recorded else "false")
@@ -1289,14 +1326,14 @@ class Core:
         if st == "x":
             return self._send(dumps({"v": 2, "type": "stage", "id": cid, "stage": "executing"}))
         if st == "i":
-            return self._send(dumps({"v": 2, "type": "outcome", "id": cid, "seq": ent[1], "status": "executing",
-                                     "interrupted": True}))
+            return self._send_ack(dumps({"v": 2, "type": "outcome", "id": cid, "seq": ent[1], "status": "executing",
+                                         "interrupted": True}))
         result, rt, err = self._journal.detail(i)
         done = err is None if st == "v" else st == "d"
         f = '{"v":2,"type":"ack","id":%s,"status":"%s","result":%s,"error":%s,"replayed":true,"recorded":true%s}' % (
             dumps(cid), "done" if done else "failed", result or "null", "null" if err is None else dumps(err),
             ',"result_truncated":true' if rt else "")
-        return self._send(f)
+        return self._send_ack(f)
 
     def _refuse(self, cid, code, message):
         # A refusal before execution: the command definitely did not run (2.3).
@@ -1458,8 +1495,10 @@ class Core:
                 self._logf("outbox record %s unreadable; dropped", _ob.rid(rec))
                 ob._remove(rec)
                 return
-            bucket = self._replay if replay else self._live
-            if not bucket.take():
+            if replay:
+                if not self._replay.take(1, SEND_MARGIN):
+                    continue
+            elif rec[R_KIND] != "s" and not self._live.take(1, SEND_MARGIN):
                 continue
             age = ""
             if rec[R_T] is not None:

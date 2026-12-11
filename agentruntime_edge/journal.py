@@ -7,8 +7,8 @@
 # resolver verdict on an interrupted record is written as "v". Retirement (control has committed the outcome) is a RAM
 # flag set by journal_ack; it costs no write.
 #
-# Record (at most 256 bytes): {"id", "seq", "gen", "st", "r", "rt", "e", "em", "c"}. r is the result (null and rt true
-# when over 192 bytes), e the error, em the largest seq evicted through this slot ("evicted max"), c "resource/command"
+# Record (at most 256 bytes): {"id", "seq", "gen", "st", "r", "rt", "e", "em", "k"}. r is the result (null and rt true
+# when over 192 bytes), e the error, em the largest seq evicted through this slot ("evicted max"), k "resource/command"
 # (left out when the record would be over 256 bytes). Records of another generation count as evicted.
 import json
 
@@ -61,7 +61,7 @@ class Journal:
                 continue
             try:
                 d = json.loads(t)
-                ent = [d["id"], int(d["seq"]), int(d.get("gen") or 0), d["st"], int(d.get("em") or 0), d.get("c"), False]
+                ent = [d["id"], int(d["seq"]), int(d.get("gen") or 0), d["st"], int(d.get("em") or 0), d.get("k"), False]
             except Exception:
                 continue  # unreadable: treated as empty (its seq is lost; the hwm may be lower than it was)
             if ent[_ST] == "x":
@@ -173,7 +173,7 @@ class Journal:
         while True:
             t = '{"id":%s,"seq":%d,"gen":%d,"st":"%s","r":%s,"rt":%s,"e":%s,"em":%d%s}' % (
                 _q(cid), seq, self.gen, st, "null" if result is None else result, "true" if rt else "false",
-                "null" if err is None else _q(err), em, ',"c":%s' % _q(c) if c else "")
+                "null" if err is None else _q(err), em, ',"k":%s' % _q(c) if c else "")
             if len(t) <= ENTRY_BYTES:
                 return t
             if result is not None:

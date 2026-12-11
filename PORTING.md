@@ -79,19 +79,32 @@ before execution are `error` frames naming the command id, each meaning "not exe
   reader (a `welcome`, a `close`) in the middle of an admission, and a session change can never interleave with one.
   The only await is the handler call: a handler that awaits across a session change finishes, its outcome is
   committed, and its `ack` goes on the current connection or, if the connection dropped, after the next `welcome`.
-  A recheck that arrives while it runs is answered `executing`.
+  A recheck that arrives while it runs is answered `executing`. As in the Arduino library, commands received before
+  a drop still run while their epoch is the latest one (the queue is kept, and run while the client waits to
+  reconnect); a command that arrives on a connection before that connection's `welcome` is refused `stale_session`.
+  Answers that cannot go out (16 at most) are sent right after the next `welcome`, before the recheck answers. A
+  full command queue answers `journal_busy` to journal-tracked commands and `ack failed busy` to the others.
 - **Store.** One file per record in a directory (`/edge` on boards): `jh` (journal id and generation), `j0`... (journal
   records), `o0`... (persistent outbox records), `boot` (the boot counter). Each write is a temporary file plus a
   rename. A store that cannot be opened, or whose boot counter cannot be written, is not used that boot: the board
   announces no journal and no persistent outbox, uses a random boot number, and health says `storage_failed`.
-- **Journal records** carry one field beyond the spec's list: `c`, `"resource/command"`, so `on_interrupted` can say
-  which command was interrupted and latest-wins survives a restart. It is left out when a record would be over
-  256 bytes.
+- **Journal records** carry one field beyond the spec's list: `k`, `"resource/command"` (as in the Arduino library), so
+  `on_interrupted` can say which command was interrupted and latest-wins survives a restart. It is left out when a
+  record would be over 256 bytes. A verdict (`st: "v"`) is "done" when `e` is null, else "failed" with `e`.
+- **Store health.** After a failed write the store counts as failed for 60 s (`storage_failed` in health,
+  journal-tracked commands refused `storage_failed`); a successful write clears it.
+- **Outbox.** Overflow drops only unsent records of this boot; drop reports coalesce per (resource, event, reason,
+  generation), at most 32 ranges, and stop collecting once sent. A persistent event that could not be written and
+  has no fallback gives its `hseq` back, so it leaves no false gap. History states keep the 1-per-second spacing but
+  are not counted against the live bucket. Records are sent with half a token kept back in each bucket: the platform
+  counts by arrival time, and a record sent exactly at the limit can arrive early after jitter. Any `error` frame
+  naming a record other than `rate_limited`, `slow_down`, `unavailable` and `not_ready` drops the record.
 - **RAM use.** Journal entries are kept in RAM without their results (results are read back from the file when a
   duplicate or a recheck needs them). Outbox records keep their JSON text only.
-- **Test hook.** `edge.test_fault = fn(point, command_id)` is called at boundaries 3-7 of the spec's fault matrix
-  (frame received and admitted, intent committed, action starts, action completed, result committed). The conformance
-  client uses it for `EDGE_TEST_FAULT=<point>:<crash|drop>`.
+- **Test hook.** `edge.test_fault = fn(point, frame)` is called for journal-tracked commands at boundaries 3-7 of the
+  spec's fault matrix (frame taken for admission before any check, intent committed, right before the handler, right
+  after it, outcome committed); returning True drops the connection there and the command goes on. The reliability
+  test device (`tests/reliability_client.py`) uses it for `args.fault` and `EDGE_TEST_FAULT=<point>:<crash|drop>`.
 
 ## MicroPython specifics found while building
 
@@ -104,7 +117,8 @@ before execution are `error` frames naming the command id, each meaning "not exe
   year is before 2025.
 - `asyncio.open_connection()` imports `socket` on every call, and MicroPython looks for a `socket` module on
   `sys.path` before using the built-in one. On a slow filesystem this adds a delay to each connection attempt; on the
-  unix port run from a network share it was up to 3 seconds.
+  unix port run from a network share it was up to 3 seconds. `ws.py` imports `socket` once at load, so later
+  imports are a `sys.modules` lookup and reconnects do not touch the file system for it.
 
 ## Testing a change
 
@@ -112,6 +126,7 @@ before execution are `error` frames naming the command id, each meaning "not exe
 scripts/run-tests.sh                                   # unit tests, CPython and the unix port
 scripts/run-conformance.sh                             # the base checks on the unix port (ws://)
 TLS=1 scripts/run-conformance.sh                       # the same over wss:// with a throwaway localhost certificate
+RELIABILITY=1 scripts/run-conformance.sh               # the reliability checks RC1-RC10 (add TLS=1 for wss://)
 micropython tests/tls_check.py --other-ca other.pem    # TLS against router.agentruntime.io (needs internet)
 ```
 

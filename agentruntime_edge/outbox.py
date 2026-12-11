@@ -31,7 +31,7 @@ NOT_ACCEPTED = "not_accepted"
 
 PERSISTENT_RECORD_BYTES = 256
 RAM_RECORD_OFFLINE_BYTES = 1024
-MAX_DROP_RANGES = 64
+MAX_DROP_RANGES = 32
 DROP_WRITE_MS = 60000  # a drop report that covers persistent records is written at most once a minute
 
 # Record fields. KIND: "e" event, "s" history state, "d" drop report. REST: the fields after "type" and "id" (RAM
@@ -60,9 +60,10 @@ def rid(r):
 
 
 class Outbox:
-    def __init__(self, store, new_id, budget, ram_n=32, ram_bytes=8192, pers_n=64):
+    def __init__(self, store, new_id, budget, ram_n=32, ram_bytes=8192, pers_n=64, undo_id=None):
         self.store = store
         self.new_id = new_id  # () -> (generation, boot, hseq)
+        self.undo_id = undo_id  # (hseq): gives back a number no record kept (no false gap)
         self.budget = budget
         self.ram_n = ram_n
         self.ram_bytes = ram_bytes
@@ -77,7 +78,7 @@ class Outbox:
         self.dropped_total = 0
         self.fallbacks_total = 0
         self.write_failures = 0
-        self.failed = False  # the last flash write failed (storage_failed); cleared by a successful one
+        self.fail_at = None  # ticks of the last failed flash write; cleared by a successful one
         self._drop_written = None
 
     # -- loading -------------------------------------------------------------------------------------------------------
@@ -145,7 +146,7 @@ class Outbox:
                 slot = self.free.pop(0)
                 text = "{" + self.body(r) + "}"
                 if len(text) <= PERSISTENT_RECORD_BYTES and self.store.write("o%d" % slot, text):
-                    self.failed = False
+                    self.fail_at = None
                     r[R_SLOT] = slot
                     r[R_REST] = None  # the text is in flash now
                     self.n_pers += 1
@@ -156,19 +157,25 @@ class Outbox:
                     out = REJECTED_SIZE
                 else:
                     self.write_failures += 1
-                    self.failed = True
+                    self.fail_at = now
                     out = STORAGE_FAILED
             if fallback != "ram":
+                if r is not None and self.undo_id is not None:
+                    self.undo_id(r[R_H])
                 return out
             fb = True
-        limit = self.ram_bytes if ready else RAM_RECORD_OFFLINE_BYTES
-        if size > limit:
-            return REJECTED_SIZE
-        while self.n_ram >= self.ram_n or self.b_ram + size > self.ram_bytes:
+        out = None
+        if size > (self.ram_bytes if ready else RAM_RECORD_OFFLINE_BYTES):
+            out = REJECTED_SIZE
+        while out is None and (self.n_ram >= self.ram_n or self.b_ram + size > self.ram_bytes):
             if ready and not live_ok:
-                return REJECTED_RATE
-            if overflow == "drop_newest" or not self._evict(kind, res, ev, False, now):
-                return REJECTED_CAPACITY
+                out = REJECTED_RATE
+            elif overflow == "drop_newest" or not self._evict(kind, res, ev, False, now):
+                out = REJECTED_CAPACITY
+        if out is not None:
+            if r is not None and self.undo_id is not None:
+                self.undo_id(r[R_H])  # a fallback that found no room either
+            return out
         if r is None:
             r = self._rec(kind, res, ev, rest, max_age, now, w)
         r[R_SIZE] = size
@@ -187,7 +194,8 @@ class Outbox:
         """drop_oldest: drops the oldest unsent record of the same declaration kept the same way. False when there is
         none (the new record is then refused: rejected_capacity)."""
         for r in self.recs:
-            if r[R_KIND] == kind and r[R_RES] == res and r[R_EV] == ev and r[R_SENT] is None and (r[R_SLOT] >= 0) == persistent:
+            if (r[R_KIND] == kind and r[R_RES] == res and r[R_EV] == ev and r[R_SENT] is None and r[R_B] == self.boot
+                    and (r[R_SLOT] >= 0) == persistent):
                 self._remove(r)
                 self._dropped(r, "overflow", now)
                 return True
@@ -201,7 +209,7 @@ class Outbox:
             # History states have no event name for a drop report, and a report's ranges are read against its own
             # (generation, boot): records of an earlier boot cannot be covered. Their hseq stays a gap.
             return
-        key = (r[R_RES], r[R_EV], reason)
+        key = (r[R_RES], r[R_EV], reason, r[R_G])
         d = self.drops.get(key)
         h = r[R_H]
         if d is not None and d[R_SENT] is None:
@@ -244,7 +252,7 @@ class Outbox:
             self._drop_written = now
             x[3] = False
             if len(text) <= PERSISTENT_RECORD_BYTES and self.store.write("o%d" % slot, text):
-                self.failed = False
+                self.fail_at = None
                 if new:
                     d[R_SLOT] = slot
                     self.n_pers += 1
@@ -253,7 +261,7 @@ class Outbox:
                     self.free.insert(0, slot)
                 if len(text) <= PERSISTENT_RECORD_BYTES:
                     self.write_failures += 1
-                    self.failed = True
+                    self.fail_at = now
             return  # one write per call
 
     def sending(self, r):
