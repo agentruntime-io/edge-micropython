@@ -4,10 +4,13 @@ Connect a MicroPython board to [AgentRuntime](https://agentruntime.io). Workflow
 events start workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the
 platform: no tunnel, no broker, no inbound port.
 
-**Status:** 0.1.0, **not yet run on hardware**. It is written for MicroPython 1.24 or newer on ESP32 and on Raspberry
-Pi Pico W / Pico 2 W. On the MicroPython unix port (1.24.1 and 1.29.0) and on CPython it passes its unit tests and
-the ten checks of the Edge conformance server, over `ws://` and over `wss://`; on the unix port it also completed a
-TLS handshake with `router.agentruntime.io` against the pinned roots, and refused an unrelated root and a wrong host
+**Status:** `main` speaks **protocol 2** (the Edge reliability release: command journal, acknowledged event outbox,
+session fencing). It is not released yet; the released 0.1.0 speaks protocol 1, which the platform stops accepting
+when protocol 2 goes live. **Not yet run on hardware**. It is written for MicroPython 1.24 or newer on ESP32 and on Raspberry
+Pi Pico W / Pico 2 W. Protocol 2 passes its unit tests on CPython; the MicroPython unix port runs and the reliability
+conformance checks are recorded in the pull request that brought it. 0.1.0 passed its unit tests and the ten
+protocol 1 conformance checks on the unix port (1.24.1 and 1.29.0) over `ws://` and `wss://`, and completed a TLS
+handshake with `router.agentruntime.io` against the pinned roots, and refused an unrelated root and a wrong host
 name. See [What has not been checked](#what-has-not-been-checked).
 
 It is a port of the [Arduino library](https://github.com/agentruntime-io/edge-arduino) with the same protocol,
@@ -31,7 +34,7 @@ From your computer, with the board on USB:
 mpremote mip install github:agentruntime-io/edge-micropython@v0.1.0
 ```
 
-This puts the package `agentruntime_edge` (five files, about 54 KB of source) in `/lib`. It needs nothing else:
+This puts the package `agentruntime_edge` (eight files) in `/lib`. It needs nothing else:
 `asyncio`, `ssl` and `ntptime` are built into the ESP32 and Pico W firmware.
 
 On a board short of RAM, compiling the source at import may run out of memory. Use the precompiled package instead:
@@ -78,39 +81,69 @@ trigger on `button_pressed` starts a workflow.
 - Builds the capability document from `device()`, `command()`, `event()` and `state()`, checks it against the
   platform's rules before connecting (names, counts, classes, sizes; schemas only need to be JSON objects, the server
   validates them fully), and sends it in `hello`.
-- Runs commands in its own task and answers each with `ack`. A repeated command id (a retry) gets the first answer
-  and the handler does not run again; the last 32 ids per device are remembered. A command whose `ttl_ms` has passed
-  is refused with `expired` and not run. Handlers may be plain or `async` functions.
-- Gives every event a unique key unless you pass one, and keeps to 10 events per second (burst 50). `emit()` returns
-  `False` when an event is not sent; `edge.last_error` says why (`not_connected`, `not_accepted`, `unknown_event`,
-  `rate_limited`, `too_large`).
-- Sends state at most once a second per device (the latest wins) and again after every reconnect.
+- Runs commands in its own task and answers each with `ack`. Before running one it checks, in order: that it belongs
+  to the current session (the `epoch` from `welcome`; else `stale_session`), its admission deadline (`ttl_ms`; else
+  `expired`), whether it already ran (a repeated id gets the first answer with `replayed: true` and the handler does
+  not run again), replay protection and latest-wins for the command kinds that need them (`stale_command`,
+  `superseded`), and, for journal-tracked commands, a free journal slot and flash write budget (`journal_full`,
+  `journal_busy`, `storage_failed`). Every refusal means the command did not run. Handlers may be plain or `async`
+  functions. A handler still running when the connection changes finishes, and its answer is sent after the next
+  `welcome`.
+- Keeps a **command journal** in flash for the commands the platform marks journal-tracked (the `confirmed`
+  delivery, or `tracking="journal"`): the intent is written before the handler runs and the outcome after, so after a
+  power cut the board can still say whether a command ran, never ran, or was interrupted while running. Interrupted
+  commands are never run again; `@edge.on_interrupted` may read the hardware and settle them.
+- Keeps every event in an **outbox** until the platform acknowledges it, and replays what was kept after a reconnect
+  or (for `durability="persistent"` events) a restart, oldest first, within the platform's rate limits. `emit()`
+  returns an outcome: `"persisted"` or `"buffered_volatile"` when kept (`ok(outcome)` is true), else
+  `"rejected_capacity"`, `"rejected_budget"`, `"rejected_size"`, `"storage_failed"`, `"rejected_rate"` or
+  `"not_accepted"`. Records dropped by the overflow rule or `max_age_s` are reported to the platform as drop reports.
+- Sends plain state at most once a second per device (the latest wins) and again after every reconnect. With
+  `state(schema, history="ram")` (or `"persistent"`) every change is a record in the outbox instead, so changes made
+  while offline all arrive.
 - Applies a desired state set in the cloud through your `on_desired` handler, then reports the state, and answers
-  `welcome.recheck` from the remembered command ids.
+  the platform's rechecks of commands whose outcome it did not learn.
+- Reports its storage health (journal slots, outbox use, write budget, drops, failures) in `hello` and in `health`
+  frames when something degrades.
 - Reconnects after any drop with exponential backoff and jitter, 1 to 60 seconds. After `rotated` or `replaced` it
-  waits at least 30 seconds. After `revoked`, `run()` returns; call `set_key()` with a new secret and `run()` again.
+  waits at least 30 seconds. When the platform restarts a router it says how long to wait (`reconnect_after_ms`), or
+  answers 503 with `Retry-After`; the library waits that long instead. After `revoked`, `run()` returns; call
+  `set_key()` with a new secret and `run()` again.
 - Verifies the server certificate against two pinned roots (`agentruntime_edge/tls.py`). MicroPython's ESP32 and
   Pico W builds check certificate dates, so when the clock looks unset (before 2025) the library sets it with
   `ntptime` before connecting, and carries on (and retries with backoff) if NTP fails.
 - Skips incoming messages over 16 KB (`Edge(max_frame=…)` to change) without dropping the connection.
 
-Make physical commands idempotent (set on or off, never toggle): if the connection drops after a command is sent,
-the platform cannot know whether it ran, and a retry must be harmless.
+Make physical commands idempotent (set on or off, never toggle) where you can. For one-shot actions that must not
+run twice (dispense, unlock), declare them `final` or `delivery="confirmed"`: the platform then tracks them through
+the journal, and reports "uncertain" instead of guessing when it cannot know.
+
+### Storage
+
+The journal, the persistent events and a boot counter live in a directory: `/edge` on the board's file system by
+default (littlefs on ESP32 and Pico W). On the unix port and CPython nothing is kept unless you pass
+`store="some/dir"`. `store=False` keeps nothing on a board: it then announces no journal, the platform refuses
+journal-tracked commands unless an admin accepts a weaker guarantee, and persistent events need `fallback="ram"`.
+Defaults: 16 journal slots, 32 RAM records (8 KB), 64 persistent records of up to 256 bytes, and at most 1200 flash
+writes an hour (burst 60; a journal-tracked command or a persistent record costs 2). `edge.wipe_store()` is a factory
+reset.
 
 ## API
 
 | Call | |
 |---|---|
-| `Edge(key, host="router.agentruntime.io", port=443, path="/v1/edge/connect", tls=True, cadata=None, fw=None, max_frame=16384)` | `tls=False` only for the local conformance server; `cadata` (PEM) replaces the pinned roots |
+| `Edge(key, host="router.agentruntime.io", port=443, path="/v1/edge/connect", tls=True, cadata=None, fw=None, max_frame=16384, store=None, journal_slots=16, outbox_ram=32, outbox_ram_bytes=8192, outbox_persistent=64)` | `tls=False` only for the local conformance server; `cadata` (PEM) replaces the pinned roots; `store` see [Storage](#storage) |
 | `edge.device(key, name=None)` → `Resource` | Declare a device (keys match `^[a-z][a-z0-9_]{0,62}$`) |
-| `@r.command(name, input_schema=None, cls="final", description=None)` | Decorator; or `r.command(name, schema, cls, handler=fn)`. `cls`: `read_only`, `undoable` or `final`. The handler gets the arguments (a dict) and returns a dict (or `None`); raise to fail with the exception text as the error |
-| `r.event(name, payload_schema={"type": "object"}, description=None)` | |
-| `r.state(state_schema)` | Schemas are dicts or JSON strings |
-| `await r.emit(event, payload=None, key=None)`, `r.emit_nowait(…)` | Send an event; `True` when sent |
-| `r.report(state)` | Report the current state (a dict) |
+| `@r.command(name, input_schema=None, cls="final", description=None, delivery=None, max_queue_s=None, tracking=None, retry=None, max_trigger_age_s=None)` | Decorator; or `r.command(name, schema, cls, handler=fn)`. `cls`: `read_only`, `undoable` or `final`. The handler gets the arguments (a dict) and returns a dict (or `None`); raise to fail with the exception text as the error. `delivery`: `online_only`, `queue_until_expiry`, `desired_state` or `confirmed` (default by class); `tracking="journal"` and `retry="never"` make it stricter |
+| `r.event(name, payload_schema={"type": "object"}, description=None, durability=None, fallback=None, overflow=None, max_age_s=None)` | `durability`: `ram` (default) or `persistent`; `fallback="ram"` (persistent events only); `overflow`: `drop_oldest` (default) or `drop_newest`; `max_age_s` 1-604800 |
+| `r.state(state_schema, history=None)` | Schemas are dicts or JSON strings. `history`: `off` (default), `ram` or `persistent` |
+| `await r.emit(event, payload=None, key=None)`, `r.emit_nowait(…)` | Keep an event and send it; returns the outcome string (`ok(outcome)`). `key` is an optional business idempotency key |
+| `r.report(state)` | Report the current state (a dict); `False` when not kept |
 | `@r.on_desired` | `fn(desired)` gets only the keys to set. Return `None` when applied (the last state with those keys set is reported), a dict to report as the state, or `False` when not applied. Runs after every welcome and change: make it idempotent |
+| `@edge.on_interrupted` | `fn(info)` once per interrupted journal-tracked command after each start (`info`: `id`, `seq`, `resource`, `command`). Return a dict or `True` (it ran: done), `False` or raise (it did not: failed), `None` (cannot tell: it stays uncertain) |
 | `await edge.run()`, `edge.start()` (a task), `edge.stop()` | Run the connection |
-| `edge.ready`, `edge.stopped`, `edge.accepted(device, command=None)`, `edge.pending(…)` | Connection and approval state |
+| `edge.ready`, `edge.stopped`, `edge.accepted(device, command=None)`, `edge.pending(…)`, `edge.unavailable(device, command)` | Connection and approval state; `unavailable` gives the platform's reason (for example `journal_required`) |
+| `edge.storage_health()`, `edge.generation`, `edge.boot`, `edge.epoch`, `edge.wipe_store()` | Storage health block, identity, factory reset |
 | `edge.on_status = fn(status, detail)`, `edge.log = fn(line)`, `edge.last_error`, `edge.endpoint_id` | Diagnostics. Status values are the constants `CONNECTING`, `CONNECTED`, `READY`, `DISCONNECTED`, `UNAUTHORIZED`, `UNAVAILABLE`, `REVOKED`, `INVALID_CAPABILITIES`, `SERVER_ERROR` |
 | `edge.set_key(key)`, `edge.capability_document()`, `edge.validate()` | |
 
@@ -121,13 +154,15 @@ New or changed commands after the first connection wait for an admin's approval 
 
 The conformance server lives in the Arduino library's repository
 ([`conformance/`](https://github.com/agentruntime-io/edge-arduino/tree/main/conformance), Go). It plays the platform on
-your desk and runs the ten checks of the compatibility checklist. To run it against this library on the MicroPython
+your desk and runs the checks of the compatibility checklist, and in `-reliability` mode the reliability checks
+RC1-RC10 (journal, outbox, epoch, deadlines, drain). To run it against this library on the MicroPython
 unix port, with both repositories side by side:
 
 ```sh
 git clone https://github.com/agentruntime-io/edge-arduino ../edge-arduino
 scripts/run-conformance.sh                       # quick run, about a minute (needs Go and micropython on PATH)
 MICROPYTHON=python3 scripts/run-conformance.sh   # the same on CPython
+RELIABILITY=1 scripts/run-conformance.sh         # the reliability checks RC1-RC10, about 5 minutes; TLS=1 for wss://
 ```
 
 To test a board against it: `go run . -quick -addr 0.0.0.0:8787` in `conformance/`, then set `TEST_SERVER` in the
@@ -137,7 +172,7 @@ only; it is not an AgentRuntime key and works nowhere else. Type `b` and Enter i
 ## Tests
 
 ```sh
-scripts/run-tests.sh            # unit tests of the core and the WebSocket framing on CPython and the unix port
+scripts/run-tests.sh            # unit tests (core, journal, outbox, WebSocket framing) on CPython and the unix port
 scripts/run-conformance.sh      # the library over real sockets against the conformance server
 ```
 
@@ -147,9 +182,12 @@ To build the unix port: clone [micropython](https://github.com/micropython/micro
 ## What has not been checked
 
 - Nothing has run on an ESP32 or a Pico W yet: memory use (TLS plus the heap on an ESP32 without PSRAM), TLS inside
-  asyncio on those ports, `ntptime` at boot, and the example's pins and button are untested.
-- The full one-hour conformance soak, and the live validation case against `router.agentruntime.io` with a real
-  endpoint, have not been run.
+  asyncio on those ports, `ntptime` at boot, littlefs behaviour on a power cut during a write, and the example's pins
+  and button are untested. On the 32-bit unix port the package takes about 52 KB of heap when imported from `.mpy`
+  files (56 KB from source), and a full journal and outbox (16 + 32 + 64 records, default sizes) about 25 KB more.
+- The full one-hour conformance soak, the one-hour reliability outage (`-outage 1h`; the quick run uses 2 minutes),
+  and the live validation case against `router.agentruntime.io` with a real endpoint, have not been run.
+- `sleep()` and `idle()` (sleepy devices) are not in this library.
 - MQTT transport (planned as a second transport class) is not built yet.
 
 ## Porting

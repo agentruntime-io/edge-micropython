@@ -62,13 +62,23 @@ def make(ready=True, runs=None):
         e._on_open(box)
         hello = box.take()
         assert hello[0]["type"] == "hello"
-        e._on_text('{"v":1,"type":"welcome","endpoint_id":"ep_1","accepted":{"relay1":["set_relay"]},"pending":{}}')
+        e._on_text(welcome(endpoint_id="ep_1"))
         assert e.ready
     return e, r, box, calls
 
 
-def cmd(cid, args=None, ttl=10000, resource="relay1", command="set_relay"):
-    d = {"v": 1, "type": "command", "id": cid, "resource": resource, "command": command, "args": args}
+def welcome(accepted=None, pending=None, epoch=1, generation=1, **extra):
+    d = {"v": 2, "type": "welcome", "epoch": epoch, "generation": generation,
+         "accepted": {"relay1": ["set_relay"]} if accepted is None else accepted, "pending": pending or {}}
+    d.update(extra)
+    return json.dumps(d)
+
+
+def cmd(cid, args=None, ttl=10000, resource="relay1", command="set_relay", epoch=1, seq=None, **extra):
+    d = {"v": 2, "type": "command", "id": cid, "resource": resource, "command": command, "args": args, "epoch": epoch}
+    if seq is not None:
+        d["seq"] = seq
+    d.update(extra)
     if ttl is not None:
         d["ttl_ms"] = ttl
     return json.dumps(d)
@@ -109,7 +119,7 @@ def test_capability_document_and_hello():
     e._start_attempt()
     e._on_open(box)
     hello = box.take()[0]
-    assert hello["v"] == 1 and hello["fw"].startswith("edge-micropython/") and hello["capabilities"] == doc
+    assert hello["v"] == 2 and hello["fw"].startswith("edge-micropython/") and hello["capabilities"] == doc
 
 
 def test_validate_rules():
@@ -150,21 +160,35 @@ def test_validate_rules():
 
 def test_ping_pong_echoes_id():
     e, r, box, _ = make()
-    e._on_text('{"v":1,"type":"ping","id":"p7"}')
-    e._on_text('{"v":1,"type":"ping"}')
+    e._on_text('{"v":2,"type":"ping","id":"p7"}')
+    e._on_text('{"v":2,"type":"ping"}')
     f = box.take()
-    assert f == [{"v": 1, "type": "pong", "id": "p7"}, {"v": 1, "type": "pong"}]
+    assert f == [{"v": 2, "type": "pong", "id": "p7"}, {"v": 2, "type": "pong"}]
 
 
 def test_ignores_other_versions_unknown_types_and_deep_nesting():
     e, r, box, _ = make()
-    e._on_text('{"v":2,"type":"ping"}')
-    e._on_text('{"v":1,"type":"something_new"}')
+    e._on_text('{"v":1,"type":"ping"}')
+    e._on_text('{"v":2,"type":"something_new"}')
     e._on_text("not json")
-    e._on_text('{"v":1,"type":"ping","x":' + "[" * 40 + "]" * 40 + "}")
+    e._on_text('{"v":2,"type":"ping","x":' + "[" * 40 + "]" * 40 + "}")
     assert box.take() == []
-    e._on_text('{"v":1,"type":"ping","x":' + "[" * 30 + "]" * 30 + "}")
+    e._on_text('{"v":2,"type":"ping","x":' + "[" * 30 + "]" * 30 + "}")
     assert len(box.take()) == 1
+
+
+def test_hello_v2_device_block():
+    e, r, box, _ = make(ready=False)
+    e._begin()
+    e._start_attempt()
+    e._on_open(box)
+    h = box.take()[0]
+    assert h["v"] == 2 and h["type"] == "hello"
+    d = h["device"]
+    assert d["lib"].startswith("edge-micropython/") and d["generation"] == 0 and 1 <= d["boot"] < 2 ** 31
+    assert d["features"] == [] and "journal" not in d  # RAM store: nothing persistent
+    assert d["outbox"] == {"ram": 32, "persistent": 0}
+    assert d["storage"]["persistent"] is False and d["storage"]["degraded"] == []
 
 
 def test_command_ack_dedup_and_expiry():
@@ -172,17 +196,19 @@ def test_command_ack_dedup_and_expiry():
     e._on_text(cmd("c1", {"on": True}))
     run(e._service())
     a = box.take()
-    assert a == [{"v": 1, "type": "ack", "id": "c1", "status": "done", "result": {"relay": True}}]
+    assert a == [{"v": 2, "type": "ack", "id": "c1", "status": "done", "result": {"relay": True}}]
     e._on_text(cmd("c1", {"on": True}))  # repeated id: stored answer, not run again
     run(e._service())
+    a[0]["replayed"] = True
     assert box.take() == a and len(calls) == 1
     e._on_text(cmd("c2", {"on": True}, ttl=0))  # ttl_ms 0 is always expired
     run(e._service())
-    assert box.take()[0]["error"] == "expired" and len(calls) == 1
+    f = box.take()[0]
+    assert f["type"] == "error" and f["code"] == "expired" and f["id"] == "c2" and len(calls) == 1
     e._on_text(cmd("c3", {"on": False}, ttl=500))  # expires while queued
     advance(500)
     run(e._service())
-    assert box.take()[0]["error"] == "expired"
+    assert box.take()[0]["code"] == "expired"
     e._on_text(cmd("c4", {"on": False}, ttl=None))  # no ttl: no deadline
     advance(100000)
     run(e._service())
@@ -209,7 +235,7 @@ def test_busy_when_queue_full():
     e, r, box, _ = make()
     for i in range(17):
         e._on_text(cmd("c%d" % i, {"on": True}))
-    assert box.take() == [{"v": 1, "type": "ack", "id": "c16", "status": "failed", "error": "busy"}]
+    assert box.take() == [{"v": 2, "type": "ack", "id": "c16", "status": "failed", "error": "busy"}]
     run(e._service())
     assert len(box.take()) == 16
 
@@ -227,7 +253,7 @@ def test_async_handler():
     e._start_attempt()
     box = Box()
     e._on_open(box)
-    e._on_text('{"v":1,"type":"welcome","accepted":{"relay1":["slow"]}}')
+    e._on_text(welcome(accepted={"relay1": ["slow"]}))
     box.take()
     e._on_text(cmd("c1", {}, command="slow"))
     run(e._service())
@@ -248,26 +274,11 @@ def test_dedup_window_is_32_per_resource():
     assert len(calls) == 34  # forgotten: runs again
 
 
-def test_events_keys_and_rate_limit():
-    e, r, box, _ = make()
-    sent = sum(1 for _ in range(100) if r.emit_nowait("button_pressed", {"n": 1}))
-    assert sent == 50 and e.last_error == "rate_limited"
-    keys = [f["key"] for f in box.take()]
-    assert len(set(keys)) == 50
-    advance(1000)
-    sent = sum(1 for _ in range(100) if r.emit_nowait("button_pressed"))
-    assert sent == 10
-    assert not r.emit_nowait("not_declared") and e.last_error == "unknown_event"
-    assert r.emit_nowait("button_pressed", {}, key="mine") is False  # still out of tokens
-    advance(100)
-    assert r.emit_nowait("button_pressed", {}, key="mine")
-    assert box.take()[-1]["key"] == "mine"
-
-
 def test_event_needs_accepted_resource():
     e, r, box, _ = make()
-    e._on_text('{"v":1,"type":"welcome","accepted":{},"pending":{"relay1":["set_relay"]}}')
-    assert not r.emit_nowait("button_pressed") and e.last_error == "not_accepted"
+    e._on_text(welcome(accepted={}, pending={"relay1": ["set_relay"]}))
+    assert r.emit_nowait("button_pressed") == core.NOT_ACCEPTED and e.last_error == "not_accepted"
+    assert r.emit_nowait("not_declared") == core.NOT_ACCEPTED
     assert e.pending("relay1", "set_relay") and not e.accepted("relay1")
 
 
@@ -275,13 +286,15 @@ def test_state_at_most_once_a_second_latest_wins():
     e, r, box, _ = make()
     assert r.report({"relay": True})
     assert r.report({"relay": False})
-    assert box.take() == [{"v": 1, "type": "state", "resource": "relay1", "state": {"relay": True}}]
+    assert box.take() == [{"v": 2, "type": "state", "resource": "relay1", "state": {"relay": True}, "sseq": 1,
+                           "age_ms": 0}]
     advance(999)
     run(e._service())
     assert box.take() == []
     advance(1)
     run(e._service())
-    assert box.take() == [{"v": 1, "type": "state", "resource": "relay1", "state": {"relay": False}}]
+    assert box.take() == [{"v": 2, "type": "state", "resource": "relay1", "state": {"relay": False}, "sseq": 2,
+                           "age_ms": 1000}]
     assert not r.report([1]) and e.last_error == "state_not_object"
 
 
@@ -295,9 +308,10 @@ def test_state_resent_after_reconnect():
     e._on_open(box)
     box.take()
     advance(5000)
-    e._on_text('{"v":1,"type":"welcome","accepted":{"relay1":[]}}')
+    e._on_text(welcome(accepted={"relay1": []}, epoch=2))
     run(e._service())
-    assert box.take() == [{"v": 1, "type": "state", "resource": "relay1", "state": {"relay": True}}]
+    f = box.take()
+    assert len(f) == 1 and f[0]["state"] == {"relay": True} and f[0]["sseq"] == 2 and f[0]["age_ms"] == 10000
 
 
 def test_desired_applied_then_reported():
@@ -311,35 +325,22 @@ def test_desired_applied_then_reported():
     r.report({"relay": False, "temp": 20})
     box.take()
     advance(2000)
-    e._on_text('{"v":1,"type":"desired","resource":"relay1","state":{"relay":true}}')
-    e._on_text('{"v":1,"type":"desired","resource":"nope","state":{"relay":true}}')
+    e._on_text('{"v":2,"type":"desired","resource":"relay1","state":{"relay":true}}')
+    e._on_text('{"v":2,"type":"desired","resource":"nope","state":{"relay":true}}')
     run(e._service())
     assert applied == [{"relay": True}]
-    assert box.take() == [{"v": 1, "type": "state", "resource": "relay1", "state": {"relay": True, "temp": 20}}]
+    assert [f["state"] for f in box.take()] == [{"relay": True, "temp": 20}]
     # a handler may report its own reading, or refuse
-    r.on_desired(lambda d: {"relay": "stuck"} if False else {"relay": False})
+    r.on_desired(lambda d: {"relay": False})
     advance(2000)
-    e._on_text('{"v":1,"type":"desired","resource":"relay1","state":{"relay":true}}')
+    e._on_text('{"v":2,"type":"desired","resource":"relay1","state":{"relay":true}}')
     run(e._service())
     assert box.take()[0]["state"] == {"relay": False}
     r.on_desired(lambda d: False)
     advance(2000)
-    e._on_text('{"v":1,"type":"desired","resource":"relay1","state":{"relay":true}}')
+    e._on_text('{"v":2,"type":"desired","resource":"relay1","state":{"relay":true}}')
     run(e._service())
     assert box.take() == []
-
-
-def test_recheck_answers_remembered_ids_only():
-    e, r, box, calls = make()
-    e._on_text(cmd("c1", {"on": True}))
-    run(e._service())
-    first = box.take()
-    e._drop()
-    e._start_attempt()
-    e._on_open(box)
-    box.take()
-    e._on_text('{"v":1,"type":"welcome","accepted":{"relay1":["set_relay"]},"recheck":["never_seen","c1"]}')
-    assert box.take() == first and len(calls) == 1 and e.rechecks_answered == 1
 
 
 def test_backoff_and_reset_on_welcome():
@@ -356,22 +357,22 @@ def test_backoff_and_reset_on_welcome():
     assert e.last_error == "unavailable"
     e._start_attempt()
     e._on_open(box)
-    e._on_text('{"v":1,"type":"welcome","accepted":{}}')
+    e._on_text(welcome())
     assert e.failures == 0
 
 
 def test_close_reasons():
     e, r, box, _ = make()
-    e._on_text('{"v":1,"type":"close","reason":"rotated"}')
+    e._on_text('{"v":2,"type":"close","reason":"rotated"}')
     assert 30000 <= e.retry_delay_ms <= 60000 and not e.stopped
     e._start_attempt()
     e._on_open(box)
-    e._on_text('{"v":1,"type":"welcome","accepted":{}}')
-    e._on_text('{"v":1,"type":"close","reason":"server_shutdown"}')
+    e._on_text(welcome())
+    e._on_text('{"v":2,"type":"close","reason":"server_shutdown"}')  # no hint: normal backoff
     assert e.retry_delay_ms <= 2000
     e._start_attempt()
     e._on_open(box)
-    e._on_text('{"v":1,"type":"close","reason":"revoked"}')
+    e._on_text('{"v":2,"type":"close","reason":"revoked"}')
     assert e.stopped and e.last_error == "revoked"
     e.set_key("are_ep_test")  # the same key does not resume
     assert e.stopped
@@ -392,11 +393,11 @@ def test_timers():
     assert e._phase == core._WAITING  # no welcome within 30 s
     e._start_attempt()
     e._on_open(box)
-    e._on_text('{"v":1,"type":"welcome","accepted":{}}')
+    e._on_text(welcome())
     advance(89999)
     e._tick()
     assert e.ready
-    e._on_text('{"v":1,"type":"ping"}')
+    e._on_text('{"v":2,"type":"ping"}')
     advance(89999)
     e._tick()
     assert e.ready

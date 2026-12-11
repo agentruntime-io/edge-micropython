@@ -35,11 +35,27 @@ class Edge(Core):
 
     tls=False and a host/port are for the local conformance server only. cadata replaces the pinned roots (PEM).
     max_frame is the largest incoming frame kept (16 KB by default); larger ones are skipped.
+
+    store keeps the command journal, the persistent event records and the boot counter: a directory path or a
+    FileStore. The default is "/edge" on the board's file system (littlefs on ESP32 and Pico W); on the unix port and
+    CPython it is RAM only unless a directory is given. store=False keeps nothing across restarts (no journal: the
+    platform then refuses journal-tracked commands unless an admin accepts a weaker guarantee).
+    journal_slots (4-64, default 16), outbox_ram (records, default 32), outbox_ram_bytes (default 8 KB) and
+    outbox_persistent (records, default 64) size the journal and the outbox.
     """
 
     def __init__(self, key, host="router.agentruntime.io", port=443, path="/v1/edge/connect", tls=True, cadata=None,
-                 fw=None, max_frame=core.RECEIVE_CAP_BYTES):
-        Core.__init__(self, key, host, port, path, fw)
+                 fw=None, max_frame=core.RECEIVE_CAP_BYTES, store=None, journal_slots=core.JOURNAL_SLOTS,
+                 outbox_ram=core.OUTBOX_RAM_RECORDS, outbox_ram_bytes=core.OUTBOX_RAM_BYTES,
+                 outbox_persistent=core.OUTBOX_PERSISTENT_RECORDS):
+        if store is None:
+            import sys
+
+            store = None if sys.platform in ("linux", "darwin", "win32", "cygwin") else "/edge"
+        elif store is False:
+            store = None
+        Core.__init__(self, key, host, port, path, fw, store, journal_slots, outbox_ram, outbox_ram_bytes,
+                      outbox_persistent)
         self._tls = tls
         self._cadata = cadata
         self._max_frame = max_frame
@@ -65,12 +81,16 @@ class Edge(Core):
             self.last_error = "no_key"
             return
         self._begin()
+        await self._resolve()  # interrupted journal-tracked commands, once per start (on_interrupted)
         while True:
             if self._phase == core._WAITING:
                 while self._phase == core._WAITING:
                     left = self._wait_ms - ticks_diff(ticks_ms(), self._phase_at)
                     if left <= 0:
                         break
+                    if self._queue:
+                        await self._service()  # commands received before a drop still run (their epoch is current)
+                        continue
                     await _sleep_ms(left if left < 200 else 200)  # short naps, so stop() and set_key() take effect
                 if self._phase != core._WAITING:
                     continue
@@ -102,7 +122,7 @@ class Edge(Core):
             )
         except _ws.HandshakeError as e:
             self._logf("refused: HTTP %d", e.status)
-            self._on_disconnect(e.status)
+            self._on_disconnect(e.status, e.retry_after)
             return
         except Exception as e:
             self._logf("connect failed: %s", _describe(e))
