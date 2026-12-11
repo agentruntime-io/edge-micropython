@@ -12,7 +12,7 @@ import asyncio
 import network
 from machine import Pin
 
-from agentruntime_edge import Edge, READY
+from agentruntime_edge import Edge, READY, ok
 
 WIFI_SSID = "your-wifi"
 WIFI_PASS = "your-password"
@@ -63,7 +63,9 @@ def set_relay(args):
     return {"relay": args["on"]}  # raise an exception to fail the command
 
 
-relay.event("button_pressed", {"type": "object", "properties": {"count": {"type": "integer"}}})
+# persistent: written to flash before emit() returns "persisted", kept across a power cut until the platform acks it
+relay.event("button_pressed", {"type": "object", "properties": {"count": {"type": "integer"}}},
+            durability="persistent", fallback="ram")
 relay.state({"type": "object", "properties": {"relay": {"type": "boolean"}}})
 
 
@@ -79,19 +81,21 @@ async def watch_button():
         now = button.value()
         if last == 1 and now == 0:
             presses += 1
-            await relay.emit("button_pressed", {"count": presses})
+            out = await relay.emit("button_pressed", {"count": presses})
+            if not ok(out):
+                print("button event not kept:", out)
         last = now
         await asyncio.sleep_ms(20)  # also debounces the button
 
 
 async def watch_console():
-    # b + Enter in the REPL console sends a burst of 100 events.
+    # b + Enter in the REPL console emits a burst of 100 events.
     reader = asyncio.StreamReader(sys.stdin)
     while True:
         line = await reader.readline()
         if line.strip() == b"b" or line.strip() == "b":
-            sent = sum(1 for _ in range(100) if relay.emit_nowait("button_pressed"))
-            print("burst: %d of 100 sent (%s)" % (sent, edge.last_error))
+            kept = sum(1 for _ in range(100) if ok(relay.emit_nowait("button_pressed")))
+            print("burst: %d of 100 kept (%s)" % (kept, edge.last_error))
 
 
 async def main():

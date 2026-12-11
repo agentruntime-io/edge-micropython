@@ -23,9 +23,10 @@ OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0, 1, 2, 8, 9, 10
 class HandshakeError(Exception):
     """The server answered the upgrade with an HTTP status other than 101 (401, 503, ...)."""
 
-    def __init__(self, status):
+    def __init__(self, status, retry_after=None):
         super().__init__("HTTP %d" % status)
         self.status = status
+        self.retry_after = retry_after  # seconds, from a Retry-After header (a draining router's 503)
 
 
 class ClosedError(Exception):
@@ -94,15 +95,23 @@ async def connect(host, port, path, headers=(), ssl=None, max_size=16384):
             raise ClosedError("not an HTTP response")
         status = int(parts[1])
         accept = None
+        retry_after = None
         for _ in range(100):
             h = await reader.readline()
             if not h or h == b"\r\n" or h == b"\n":
                 break
             i = h.find(b":")
-            if i > 0 and h[:i].strip().lower() == b"sec-websocket-accept":
-                accept = h[i + 1 :].strip()
+            if i > 0:
+                name = h[:i].strip().lower()
+                if name == b"sec-websocket-accept":
+                    accept = h[i + 1 :].strip()
+                elif name == b"retry-after":
+                    try:
+                        retry_after = int(h[i + 1 :].strip())
+                    except ValueError:
+                        pass
         if status != 101:
-            raise HandshakeError(status)
+            raise HandshakeError(status, retry_after)
         want = accept_key(key)
         if want is not None and accept != want:
             raise ClosedError("bad Sec-WebSocket-Accept")

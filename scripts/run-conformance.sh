@@ -3,6 +3,9 @@
 # unix port: no hardware needed.
 #   scripts/run-conformance.sh                    # quick run (about a minute)
 #   scripts/run-conformance.sh -soak 1h           # extra flags go to the server (the full run before a release)
+#   RELIABILITY=1 scripts/run-conformance.sh      # the reliability checks RC1-RC10 (server -reliability, client
+#                                                 # tests/reliability_client.py --store build/rel-store, started
+#                                                 # again after every exit other than 0, like a board booting)
 # Settings (environment):
 #   EDGE_ARDUINO     edge-arduino checkout (default: ../edge-arduino; clone https://github.com/agentruntime-io/edge-arduino)
 #   CONFORMANCE_BIN  a prebuilt conformance server binary instead (then Go is not needed)
@@ -32,15 +35,33 @@ if [ "${TLS:-0}" = 1 ]; then
   CLIENT_ARGS+=(--host localhost --tls-ca "$ROOT/build/localhost.pem")
 fi
 
-"$SERVER" -quick -addr "127.0.0.1:$PORT" "${SERVER_TLS[@]}" "$@" > "$ROOT/build/conformance.log" 2>&1 &
+SERVER_ARGS=(-quick -addr "127.0.0.1:$PORT")
+[ -n "${RELIABILITY:-}" ] && SERVER_ARGS+=(-reliability)
+"$SERVER" "${SERVER_ARGS[@]}" "${SERVER_TLS[@]}" "$@" > "$ROOT/build/conformance.log" 2>&1 &
 SRV=$!
 sleep 1
-(cd "$ROOT" && exec "$MICROPYTHON" tests/conformance_client.py "${CLIENT_ARGS[@]}") > "$ROOT/build/client.log" 2>&1 &
-CLIENT=$!
+if [ -n "${RELIABILITY:-}" ]; then
+  # A fresh board: empty store and test state. The client exits 137 at a crash fault (killed), 3 on "restart", 4
+  # after a factory reset; the loop starts it again until it exits 0 (close revoked or the time limit).
+  rm -rf "$ROOT/build/rel-store" "$ROOT/build/rel-store.state"
+  ( set +e; cd "$ROOT"; : > build/client.log
+    while true; do
+      "$MICROPYTHON" tests/reliability_client.py "${CLIENT_ARGS[@]}" --store build/rel-store --seconds 3000 >> build/client.log 2>&1
+      code=$?
+      echo "[runner] client exited $code" >> build/client.log
+      [ $code -eq 0 ] && break
+      kill -0 $SRV 2>/dev/null || break
+    done ) &
+  CLIENT=$!
+else
+  (cd "$ROOT" && exec "$MICROPYTHON" tests/conformance_client.py "${CLIENT_ARGS[@]}") > "$ROOT/build/client.log" 2>&1 &
+  CLIENT=$!
+fi
 set +e
 wait $SRV
 CODE=$?
 kill $CLIENT 2>/dev/null
+pkill -f "tests/reliability_client.py" 2>/dev/null || true
 wait $CLIENT 2>/dev/null
 set -e
 cat "$ROOT/build/conformance.log"

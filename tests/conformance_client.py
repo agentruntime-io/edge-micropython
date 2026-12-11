@@ -3,7 +3,8 @@
 #   micropython tests/conformance_client.py [--host 127.0.0.1] [--port 8787] [--key are_ep_conformance_localtest]
 #                                           [--tls-ca ca.pem]   (wss://: the server runs with -tls-cert/-tls-key)
 # After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
-# first welcome it also sends a burst of 100 events (the library lets 50 through, then 10 per second). It exits after a
+# first welcome it also emits a burst of 100 events as fast as it can, yielding to the connection between them (the
+# library sends 50 at once, then 10 per second, within the window of 8 unacked; the rest are refused rejected_rate). It exits after a
 # "revoked" close, or after --seconds.
 import sys
 
@@ -11,7 +12,7 @@ sys.path.insert(0, __file__.rsplit("/", 2)[0] if "/" in __file__ else "..")
 sys.path.insert(0, ".")
 
 import asyncio
-from agentruntime_edge import Edge, READY
+from agentruntime_edge import Edge, READY, ok
 
 try:
     from time import ticks_ms, ticks_diff
@@ -94,11 +95,15 @@ async def main():
             if not burst_done:
                 burst_done = True
                 sent = 0
+                outcomes = {}
                 for _ in range(100):
                     st["presses"] += 1
-                    if relay.emit_nowait("button_pressed", {"count": st["presses"]}):
+                    o = relay.emit_nowait("button_pressed", {"count": st["presses"]})
+                    outcomes[o] = outcomes.get(o, 0) + 1
+                    if ok(o):
                         sent += 1
-                say("burst: %d of 100 events sent, the rest refused locally (%s)" % (sent, edge.last_error))
+                    await asyncio.sleep(0.002)  # let the connection send and take acks
+                say("burst: %d of 100 events kept %s" % (sent, outcomes))
         await asyncio.sleep(0.005)
     say("stopped: %s" % (edge.last_error if edge.stopped else "time limit"))
     edge.stop()
