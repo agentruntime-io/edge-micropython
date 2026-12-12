@@ -8,8 +8,9 @@ platform: no tunnel, no broker, no inbound port.
 outbox and session fencing. **Update every board:** `router.agentruntime.io` accepts only protocol 2 since
 2026-12-12, so a board on 0.1.0 connects and is dropped at once (see [Upgrading from 0.1.0](#upgrading-from-010)).
 **Not yet run on hardware**. It is written for MicroPython 1.24 or newer on ESP32 and on Raspberry Pi Pico W /
-Pico 2 W. 0.2.0 passes its unit tests on CPython and on the MicroPython unix port (1.24.1 and 1.29.0), and the ten
-conformance checks plus the reliability checks RC1-RC10 over `ws://` and `wss://`. See
+Pico 2 W. Checked on the MicroPython unix port from the precompiled `.mpy` files: the unit tests on 1.24.1 and
+1.29.0 (and on CPython), and on 1.24.1 the ten conformance checks over `ws://` and `wss://` and the reliability
+checks RC1-RC10 over `ws://` (the conformance server's reliability mode does not serve TLS yet). See
 [What has not been checked](#what-has-not-been-checked).
 
 It is a port of the [Arduino library](https://github.com/agentruntime-io/edge-arduino) with the same protocol,
