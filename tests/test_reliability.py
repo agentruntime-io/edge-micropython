@@ -449,6 +449,52 @@ def test_reservation_refusals_and_write_failures():
     assert box3.take()[0]["code"] == "storage_failed" and calls3 == []
 
 
+def test_journal_dedupe_only_from_the_journal_and_unrecorded_results():
+    d = new_dir()
+    st = FaultStore(d)
+    e, r, box, calls = make(store=st)
+    # the outcome write fails: the ack says recorded false, and a duplicate gets the held result, not "executing"
+    real = st.write
+    n = [0]
+
+    def outcome_fails(name, text):
+        if name.startswith("j"):
+            n[0] += 1
+            if n[0] == 2:
+                return False
+        return real(name, text)
+
+    st.write = outcome_fails
+    e._on_text(cmd("j1", 1, journal=True, command="dispense"))
+    service(e)
+    a = box.take("ack")[0]
+    assert a["status"] == "done" and a["recorded"] is False and len(calls) == 1
+    st.write = real
+    e._on_text(cmd("j1", 1, journal=True, command="dispense"))
+    service(e)
+    f = box.take()
+    assert len(f) == 1 and f[0]["type"] == "ack" and f[0]["replayed"] is True and f[0]["recorded"] is False, f
+    assert f[0]["result"] == a["result"] and len(calls) == 1
+    e._on_text(welcome(epoch=2, recheck=[{"id": "j1", "seq": 1, "generation": 1, "boot": e.boot,
+                                           "tracking": "journal"}]))
+    o = box.take("outcome")[0]
+    assert o["status"] == "done" and o["recorded"] is False and o["result"] == a["result"]
+    # after a restart the held result is gone: the entry reads interrupted
+    e2, r2, box2, calls2 = restart(e, d)
+    e2._on_text(cmd("j1", 1, journal=True, command="dispense"))
+    service(e2)
+    assert box2.take()[0]["interrupted"] is True and calls2 == []
+    # the RAM window never answers a journal-tracked frame: a volatile answer with the same id does not count
+    e3, r3, box3, calls3 = make(store=new_dir())
+    e3._on_text(cmd("x1", 5))  # volatile: kept in the RAM window
+    service(e3)
+    box3.take()
+    e3._on_text(cmd("x1", 6, journal=True, command="dispense"))
+    service(e3)
+    f = box3.take()
+    assert [x["type"] for x in f] == ["stage", "stage", "ack"] and "replayed" not in f[2] and len(calls3) == 2
+
+
 def test_latest_wins():
     e, r, box, calls = make()
     e._on_text(cmd("a", 5, order="latest"))
