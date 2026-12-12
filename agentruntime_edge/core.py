@@ -34,7 +34,7 @@ from .outbox import R_KIND, R_RES, R_T, R_SENT, R_W
 from .journal import Journal
 from .store import FileStore, MemoryStore
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 # Protocol constants. They match the Arduino core (EdgeProtocol::k*) and PORTING.md; ports must keep these values.
 PROTOCOL_VERSION = 2
