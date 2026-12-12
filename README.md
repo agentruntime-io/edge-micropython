@@ -4,14 +4,13 @@ Connect a MicroPython board to [AgentRuntime](https://agentruntime.io). Workflow
 events start workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the
 platform: no tunnel, no broker, no inbound port.
 
-**Status:** `main` speaks **protocol 2** (the Edge reliability release: command journal, acknowledged event outbox,
-session fencing). It is not released yet; the released 0.1.0 speaks protocol 1, which the platform stops accepting
-when protocol 2 goes live. **Not yet run on hardware**. It is written for MicroPython 1.24 or newer on ESP32 and on Raspberry
-Pi Pico W / Pico 2 W. Protocol 2 passes its unit tests on CPython; the MicroPython unix port runs and the reliability
-conformance checks are recorded in the pull request that brought it. 0.1.0 passed its unit tests and the ten
-protocol 1 conformance checks on the unix port (1.24.1 and 1.29.0) over `ws://` and `wss://`, and completed a TLS
-handshake with `router.agentruntime.io` against the pinned roots, and refused an unrelated root and a wrong host
-name. See [What has not been checked](#what-has-not-been-checked).
+**Status:** 0.2.0 speaks **protocol 2**, the Edge reliability release: a command journal, an acknowledged event
+outbox and session fencing. **Update every board:** `router.agentruntime.io` accepts only protocol 2 since
+2026-12-12, so a board on 0.1.0 connects and is dropped at once (see [Upgrading from 0.1.0](#upgrading-from-010)).
+**Not yet run on hardware**. It is written for MicroPython 1.24 or newer on ESP32 and on Raspberry Pi Pico W /
+Pico 2 W. 0.2.0 passes its unit tests on CPython and on the MicroPython unix port (1.24.1 and 1.29.0), and the ten
+conformance checks plus the reliability checks RC1-RC10 over `ws://` and `wss://`. See
+[What has not been checked](#what-has-not-been-checked).
 
 It is a port of the [Arduino library](https://github.com/agentruntime-io/edge-arduino) with the same protocol,
 constants and behaviour. Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
@@ -25,23 +24,34 @@ On a board with network access (after connecting Wi-Fi in the REPL):
 ```python
 import mip
 mip.install("github:agentruntime-io/edge-micropython")             # the latest
-mip.install("github:agentruntime-io/edge-micropython", version="v0.1.0")
+mip.install("github:agentruntime-io/edge-micropython", version="v0.2.0")
 ```
 
 From your computer, with the board on USB:
 
 ```sh
-mpremote mip install github:agentruntime-io/edge-micropython@v0.1.0
+mpremote mip install github:agentruntime-io/edge-micropython@v0.2.0
 ```
 
 This puts the package `agentruntime_edge` (eight files) in `/lib`. It needs nothing else:
 `asyncio`, `ssl` and `ntptime` are built into the ESP32 and Pico W firmware.
 
 On a board short of RAM, compiling the source at import may run out of memory. Use the precompiled package instead:
-download `agentruntime_edge-0.1.0-mpy6.zip` from the
-[v0.1.0 release](https://github.com/agentruntime-io/edge-micropython/releases/tag/v0.1.0) (about 20 KB of `.mpy`
+download `agentruntime_edge-0.2.0-mpy6.zip` from the
+[v0.2.0 release](https://github.com/agentruntime-io/edge-micropython/releases/tag/v0.2.0) (`.mpy`
 bytecode files, .mpy version 6, made with mpy-cross 1.24.1; tested on MicroPython 1.24.1 and 1.29.0) and copy its
 `agentruntime_edge` folder to `/lib` on the board, for example with `mpremote cp -r agentruntime_edge :/lib/`.
+
+## Upgrading from 0.1.0
+
+- Install 0.2.0 on every board (see [Install](#install)); the platform no longer accepts 0.1.0.
+- `emit()` returns an outcome string instead of `True`/`False`. Test it with `ok(outcome)`; the string says why an
+  event was not kept.
+- Events wait in an outbox until the platform acknowledges them, also while the board is offline.
+- The library now writes to `/edge` on the board's file system (the journal, persistent events and a boot counter).
+  Pass `store=False` to keep nothing; see [Storage](#storage).
+- It uses more RAM: about 52 KB of heap when imported from `.mpy` files, plus up to about 25 KB for a full journal
+  and outbox at the default sizes. On an ESP32 without PSRAM use the precompiled package and smaller limits.
 
 ## Quick start
 
