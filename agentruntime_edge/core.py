@@ -516,6 +516,9 @@ class Core:
         self._seq_seen = 0  # highest command seq seen this boot
         self._latest = {}  # "resource/command" -> highest admitted seq (latest-wins)
         self._running = None  # id of the command whose handler is running
+        # Journal-tracked commands that finished this boot but whose outcome write failed: id -> their ack frame
+        # (recorded: false). Their journal entry stays "x"; duplicates and rechecks are answered from here (4.4).
+        self._unrecorded = {}
         self._unsent = []  # acks to send after the next welcome
         self._verdicts = []  # (id, seq) of interrupted records resolved this boot, sent after the next welcome
         self._live = Bucket(EVENT_RATE_PER_SECOND, EVENT_BURST)
@@ -571,6 +574,7 @@ class Core:
         self._journal = None
         self._outbox = None
         self._latest = {}
+        self._unrecorded = {}
         self._hseq = 0
         self._gen = 0
         self._fail_at = None
@@ -1233,8 +1237,9 @@ class Core:
             return self._send_ack(dumps(a))
         seq = _int(d.get("seq")) or 0
         j = self._journal if jt else None
-        if j is not None:
-            i = j.find(cid)
+        if jt:
+            # Journal-tracked commands are deduplicated only from the journal, never from the RAM window (4.4).
+            i = j.find(cid) if j is not None else -1
             if i >= 0:
                 return self._replay_journal(i)
         else:
@@ -1316,6 +1321,8 @@ class Core:
                 self._write_failed()  # the entry stays executing: interrupted after a restart, never "failed"
             self._fault(7, d)
             frame = frame[:-1] + ',"recorded":%s}' % ("true" if recorded else "false")
+            if not recorded:
+                self._unrecorded[cid] = frame  # this boot's answer to duplicates and rechecks
         else:
             r._store_answer(cid, frame)
         self._send_ack(frame)
@@ -1324,6 +1331,9 @@ class Core:
         ent = self._journal.entry(i)
         cid, st = ent[0], ent[3]
         if st == "x":
+            held = self._unrecorded.get(cid)
+            if held is not None:  # it finished this boot but its outcome write failed: the held result
+                return self._send_ack(held[:-1] + ',"replayed":true}')
             return self._send(dumps({"v": 2, "type": "stage", "id": cid, "stage": "executing"}))
         if st == "i":
             return self._send_ack(dumps({"v": 2, "type": "outcome", "id": cid, "seq": ent[1], "status": "executing",
@@ -1364,6 +1374,15 @@ class Core:
         i = j.find(cid) if j is not None else -1
         if i >= 0:
             st = j.entry(i)[3]
+            held = self._unrecorded.get(cid) if st == "x" else None
+            if held is not None:  # finished this boot, outcome write failed: the held result, recorded false
+                a = json.loads(held)
+                o["status"] = a.get("status")
+                o["result"] = a.get("result")
+                if a.get("error") is not None:
+                    o["error"] = a["error"]
+                o["recorded"] = False
+                return o
             if st in "xi":
                 o["status"] = "executing"
                 if st == "i":

@@ -91,6 +91,10 @@ before execution are `error` frames naming the command id, each meaning "not exe
 - **Journal records** carry one field beyond the spec's list: `k`, `"resource/command"` (as in the Arduino library), so
   `on_interrupted` can say which command was interrupted and latest-wins survives a restart. It is left out when a
   record would be over 256 bytes. A verdict (`st: "v"`) is "done" when `e` is null, else "failed" with `e`.
+- **Dedupe.** Journal-tracked commands are deduplicated only from the journal, never from the RAM window (volatile
+  commands use the window). A journal-tracked command that finished in this boot but whose outcome write failed
+  keeps its ack in RAM: a duplicate gets that ack with `replayed: true, recorded: false`, and a recheck the same
+  result with `recorded: false`. After a restart its entry reads interrupted.
 - **Store health.** After a failed write the store counts as failed for 60 s (`storage_failed` in health,
   journal-tracked commands refused `storage_failed`); a successful write clears it.
 - **Outbox.** Overflow drops only unsent records of this boot; drop reports coalesce per (resource, event, reason,
