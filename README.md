@@ -4,20 +4,19 @@ Connect a MicroPython board to [AgentRuntime](https://agentruntime.io). Workflow
 events start workflows, and its last reported state is kept. The board keeps one outbound TLS WebSocket to the
 platform: no tunnel, no broker, no inbound port.
 
-**Status:** 0.2.0 speaks **protocol 2**, the Edge reliability release: a command journal, an acknowledged event
-outbox and session fencing. **Update every board:** `router.agentruntime.io` accepts only protocol 2 since
-2026-12-12, so a board on 0.1.0 connects and is dropped at once (see [Upgrading from 0.1.0](#upgrading-from-010)).
-**Not yet run on hardware**. It is written for MicroPython 1.24 or newer on ESP32 and on Raspberry Pi Pico W /
-Pico 2 W. Checked on the MicroPython unix port from the precompiled `.mpy` files: the unit tests on 1.24.1 and
-1.29.0 (and on CPython), and on 1.24.1 the ten conformance checks over `ws://` and `wss://` and the reliability
-checks RC1-RC10 over `ws://` (the conformance server's reliability mode does not serve TLS yet). See
-[What has not been checked](#what-has-not-been-checked).
+**Status:** 0.3.0 makes the **compact binary codec** the default: frames are five to ten times smaller than JSON,
+the board sends the heartbeat (the platform no longer pings), and a board can announce a published device profile
+instead of its capability document. JSON stays available with `Edge(codec="json")`. See
+[Codecs](#codecs-compact-and-json), [Profiles](#profiles) and [Heartbeat](#heartbeat). **Update every board** when
+the platform release that ships with 0.3.0 is live: a board on 0.2.0 then drops and re-opens its connection about
+every 90 seconds while idle (see [Upgrading from 0.2.0](#upgrading-from-020)). **On a board short of RAM (an ESP32
+without PSRAM, a Pico W), freeze the package into the firmware** ([Frozen firmware](#frozen-firmware)): frozen, the
+compact codec costs no more heap than JSON, from `.mpy` files it costs about 21 KB more ([Memory](#memory)).
 
-**Compact codec (not released yet).** The main branch adds the compact binary codec and is now the default: frames
-are five to ten times smaller than JSON, the board sends the heartbeat (the router no longer pings), and a board can
-announce a published device profile instead of its capability document. JSON stays available with
-`Edge(codec="json")`. See [Codecs](#codecs-compact-and-json), [Profiles](#profiles) and [Heartbeat](#heartbeat).
-The compact codec needs a router that speaks it; with a router that does not, use `codec="json"`.
+**Not yet run on hardware or against `router.agentruntime.io`**. It is written for MicroPython 1.24 or newer on ESP32
+and on Raspberry Pi Pico W / Pico 2 W. Checked on the MicroPython unix port from the precompiled `.mpy` files of
+the release zip: the unit tests on 1.24.1 and 1.29.0, and on 1.24.1, in both codecs, the ten conformance checks over
+`ws://` and `wss://`, the codec checks C1-C11 and the reliability checks RC1-RC10 over `ws://`. See [What has not been checked](#what-has-not-been-checked).
 
 It is a port of the [Arduino library](https://github.com/agentruntime-io/edge-arduino) with the same protocol,
 constants and behaviour. Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
@@ -31,13 +30,13 @@ On a board with network access (after connecting Wi-Fi in the REPL):
 ```python
 import mip
 mip.install("github:agentruntime-io/edge-micropython")             # the latest
-mip.install("github:agentruntime-io/edge-micropython", version="v0.2.0")
+mip.install("github:agentruntime-io/edge-micropython", version="v0.3.0")
 ```
 
 From your computer, with the board on USB:
 
 ```sh
-mpremote mip install github:agentruntime-io/edge-micropython@v0.2.0
+mpremote mip install github:agentruntime-io/edge-micropython@v0.3.0
 ```
 
 This puts the package `agentruntime_edge` in `/lib`. It needs nothing else: `asyncio`, `ssl`, `ntptime` and
@@ -48,10 +47,25 @@ board's half of the compact codec; the relay's half, used by the tests, is `test
 
 On a board short of RAM, compiling the source at import may run out of memory. Freeze the package into the firmware
 ([Frozen firmware](#frozen-firmware)), or use the precompiled package:
-download `agentruntime_edge-0.2.0-mpy6.zip` from the
-[v0.2.0 release](https://github.com/agentruntime-io/edge-micropython/releases/tag/v0.2.0) (`.mpy`
+download `agentruntime_edge-0.3.0-mpy6.zip` from the
+[v0.3.0 release](https://github.com/agentruntime-io/edge-micropython/releases/tag/v0.3.0) (`.mpy`
 bytecode files, .mpy version 6, made with mpy-cross 1.24.1; tested on MicroPython 1.24.1 and 1.29.0) and copy its
 `agentruntime_edge` folder to `/lib` on the board, for example with `mpremote cp -r agentruntime_edge :/lib/`.
+
+## Upgrading from 0.2.0
+
+- Install 0.3.0 on every board once the platform release that ships with it is live. That release moves the
+  heartbeat to the board: the platform stops sending pings, so a 0.2.0 board, which waits 90 seconds for one, drops
+  the connection and reconnects about every 90 seconds while idle. Its commands and events still work in between.
+- `Edge(key)` now uses the compact codec. Your handlers, events and state do not change: they still get and give
+  dicts keyed by name. Pass `codec="json"` to keep JSON.
+- `Edge(heartbeat_s=…)` asks for a heartbeat interval; see [Heartbeat](#heartbeat).
+- A command missing a field its schema marks required is refused `invalid_args` and its handler does not run.
+- A result too large for a frame is answered with `result_truncated` instead of the result.
+- After the platform refuses the board's profile (`unknown_profile`, `profile_mismatch`, `profile_not_allowed`), the
+  board waits 150 to 300 seconds before trying again.
+- From `.py` or `.mpy` files the compact codec takes about 21 KB more heap than JSON did. Freeze the package on
+  boards short of RAM ([Frozen firmware](#frozen-firmware)), or use `codec="json"`.
 
 ## Upgrading from 0.1.0
 
@@ -273,8 +287,17 @@ is the way to fit the library on an ESP32 without PSRAM. You need the MicroPytho
 
 3. Do not also copy the package to `/lib`: a copy on the file system is found first and loaded into RAM.
 
-Prebuilt firmware is not published yet. The recipe was checked only on the unix port (see [Memory](#memory)); no
-ESP32 or Pico W firmware was built.
+**Prebuilt firmware.** The [v0.3.0 release](https://github.com/agentruntime-io/edge-micropython/releases/tag/v0.3.0)
+has MicroPython v1.24.1 with this package frozen in, built with the manifests above:
+
+| Board | File | Flash it |
+|---|---|---|
+| ESP32 (ESP32_GENERIC) | `agentruntime_edge-0.3.0-micropython-1.24.1-ESP32_GENERIC.bin` | `esptool.py --chip esp32 erase_flash`, then `esptool.py --chip esp32 write_flash -z 0x1000 <file>` |
+| Raspberry Pi Pico W (RPI_PICO_W) | `agentruntime_edge-0.3.0-micropython-1.24.1-RPI_PICO_W.uf2` | copy it to the board in BOOTSEL mode |
+
+Built with ESP-IDF v5.2.2 and with the Pico SDK 2.0.0 (Arm GNU Toolchain 13.3.Rel1). The ESP32 app leaves 331,280 bytes
+of its 2,031,616-byte partition free, the Pico W image about 327,000 bytes of its 1,228,800. **Neither image has been booted
+on a board yet.** Pico 2 W and other boards: build your own with the recipe above.
 
 ## Memory
 
@@ -284,7 +307,7 @@ one command, one event, state, `store=False`) is connected to `tests/compact_rel
 codecs). 64-bit builds use more heap than an ESP32 or a Pico W, so compare the rows with each other rather than with
 a board's free heap.
 
-| Package loaded from: import / connected | 0.2.0, JSON | this version, JSON | this version, compact |
+| Package loaded from: import / connected | 0.2.0, JSON | 0.3.0, JSON | 0.3.0, compact |
 |---|---|---|---|
 | `.py` source | 77.5 / 89.8 KB | 75.5 / 89.8 KB | 75.5 / 103.8 KB |
 | `.mpy` files (mpy-cross 1.24.1) | 70.4 / 82.6 KB | 68.1 / 82.1 KB | 68.1 / 103.7 KB |
@@ -351,8 +374,8 @@ To build the unix port: clone [micropython](https://github.com/micropython/micro
   and button are untested. See [Memory](#memory) for the unix-port figures; a full journal and outbox (16 + 32 + 64
   records, default sizes) take about 25 KB more.
 - The compact codec has been checked against the golden vectors, the conformance server (checklist, C1-C11 and
-  RC1-RC10 in both codecs) and a local relay, not against the live router. Frozen firmware was built only for the
-  unix port.
+  RC1-RC10 in both codecs) and a local relay, not against the live router. Heap figures for frozen firmware are from the
+  unix port; the ESP32 and Pico W images on the release were built, not booted.
 - The full one-hour conformance soak, the one-hour reliability outage (`-outage 1h`; the quick run uses 2 minutes),
   and the live validation case against `router.agentruntime.io` with a real endpoint, have not been run.
 - `sleep()` and `idle()` (sleepy devices) are not in this library.
