@@ -37,7 +37,7 @@ from .outbox import R_KIND, R_RES, R_T, R_SENT, R_W
 
 # journal.py, store.py (FileStore), outbox_store.py and the codec modules are imported on first use.
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # Protocol constants. They match the Arduino core (EdgeProtocol::k*) and PORTING.md; ports must keep these values.
 PROTOCOL_VERSION = 2

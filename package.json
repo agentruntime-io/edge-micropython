@@ -15,5 +15,5 @@
     ["agentruntime_edge/ws.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/ws.py"]
   ],
   "deps": [],
-  "version": "0.2.0"
+  "version": "0.3.0"
 }
