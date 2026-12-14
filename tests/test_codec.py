@@ -7,13 +7,15 @@
 import sys
 
 sys.path.insert(0, ".")
+sys.path.insert(0, "tests")
 
 import json
 from binascii import hexlify, unhexlify
 
-from agentruntime_edge import codec_compact as cc
+import relaycodec as cc
 from agentruntime_edge import codec_typed as ct
-from agentruntime_edge.codec_compact import Session, FrameError
+from agentruntime_edge import codec_compact as dc
+from relaycodec import Session, FrameError
 
 with open("tests/vectors/compact_frames.json") as _f:
     VEC = json.load(_f)
@@ -75,6 +77,91 @@ def test_vectors_decode_back():
         same(got, v["json"], skip)
 
 
+class _Named:
+    def __init__(self, name):
+        self.name = name
+
+
+class _Res:
+    # What the device codec reads from the core's declarations: key, _commands and _events (names, ids from 1).
+    def __init__(self, key, cmds, evs):
+        self.key = key
+        self._commands = [_Named(n) for n in cmds]
+        self._events = [_Named(n) for n in evs]
+
+
+def device(kind):
+    """The library's own (device-side) codec with the vectors' session: generation 1, boot 1."""
+    d = dc.Compact()
+    if kind == "profile":
+        d.res = ct.profile_table(PROFILE)
+    else:
+        d.res = [_Res(x["key"], list(x.get("commands") or {}), list(x.get("events") or {})) for x in CAPS["resources"]]
+    d.gen = 1
+    d.boot = 1
+    return d
+
+
+def as_core(js):
+    # The core adds the attempt (seq 1287 names CMD_ID, resource 0, command 1) to frames about a command.
+    js = dict(js)
+    if js["type"] in ("ack", "stage", "outcome") and js.get("id") == CMD_ID:
+        js.update(seq=1287, resource="relay1", command="set_relay")
+    return js
+
+
+def test_device_codec_vectors():
+    # The board encodes the frames it sends to exactly the vectors' bytes and decodes the frames it receives.
+    up = down = 0
+    for v in VEC["frames"]:
+        d = device(v["table"])
+        if v["dir"] == "up" or v["json"]["type"] == "ping":
+            f = d.encode(as_core(v["json"]))
+            assert hx(f) == v["hex"], (v["name"], hx(f), v["hex"])
+            up += 1
+        if v["dir"] == "down":
+            got = d.decode(unhexlify(v["hex"]), print)
+            same(got, v["json"], ("endpoint_id", "id"))
+            if v["json"]["type"] == "command":
+                assert got["id"] == hx(cc.command_key(v["json"]["id"])), got["id"]
+            down += 1
+    assert up == 8 and down == 7, (up, down)
+
+
+def test_device_codec_bad_frames():
+    d = device("profile")
+    logs = []
+    assert d.decode(b"\x21\x00\x0a\x00\x00\x00", logs.append) is False  # length says 10, 3 follow
+    assert d.decode(b"\x21\xff\xff\x00\x00\x00\x03\x00\x00\x00", logs.append) is False  # extended, not MCP
+    assert d.decode(b"\x10\x00\x01\x00", logs.append) is None and len(logs) == 1  # short body: skipped
+    assert d.decode(b"\xee\x00\x00", logs.append)["type"] == "0xee"  # not a board's frame: the core ignores it
+    for bad in ({"v": 2, "type": "ack", "id": "never_seen", "status": "done"},
+                {"v": 2, "type": "event", "id": "1.1.1", "resource": "relay1", "event": "nope"},
+                {"v": 2, "type": "welcome"}):
+        try:
+            d.encode(bad)
+            assert False, bad
+        except dc.FrameError:
+            pass
+
+
+def test_device_cbor_matches_relay():
+    for v in (0, 23, 24, 255, 256, 65536, 1 << 32, -1, -500, 0.5, 1.1, True, None, "on", b"\x01",
+              {"b": 1, "a": [1, {"z": None}]}, [1.5, -2.25, "x" * 300]):
+        x, y = bytearray(), bytearray()
+        dc.write(x, v)
+        cc.write_generic(y, v)
+        assert x == y, v
+        assert dc.read(x) == cc.decode_cbor(x)
+    assert dc.read(unhexlify("f93e00")) == 1.5 and dc.read(unhexlify("f90001")) == 2.0 ** -24
+    for bad in ("5f", "9f", "c100", "f7", "f820", "a20101" + "0102", "820102" + "03", "1901", "3b8000000000000000"):
+        try:
+            dc.read(unhexlify(bad))
+            assert False, bad
+        except dc.FrameError:
+            pass
+
+
 def test_device_sees_command_keys():
     dev, rel = Session(PROFILE), Session(PROFILE)
     f = rel.encode({"v": 2, "type": "command", "id": CMD_ID, "seq": 1287, "epoch": 41, "resource": "relay1",
@@ -105,6 +192,10 @@ def test_code_tables_match_vectors():
             assert table[int(k)] == n, (key, k)
         assert len([x for x in table if x]) == len(c[key]), key
     assert list(cc.DEGRADED_BITS) == c["degraded_bits"]
+    # The library's own tables are the same.
+    assert dc.ERRORS == cc.ERRORS
+    assert dc.CODES == (cc.CLOSE_REASONS, cc.STAGES, cc.OUTCOME_STATUS, cc.TRACKING, cc.DROP_REASONS, cc.UNAVAILABLE,
+                        cc.DEGRADED_BITS)
     assert cc.error_code("invalid_json") == 1 and cc.error_code("unsupported_frame") == 34
     assert cc.error_code("no_such_code") == 31 and cc.error_name(0) == "failed" and cc.error_name(200) == "failed"
 

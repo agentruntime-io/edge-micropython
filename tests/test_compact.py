@@ -7,11 +7,13 @@
 import sys
 
 sys.path.insert(0, ".")
+sys.path.insert(0, "tests")
 
 import asyncio
 import json
 
-from agentruntime_edge import core, codec_compact as cc
+from agentruntime_edge import core
+import relaycodec as cc
 from agentruntime_edge.core import Core
 
 clock = [100000]
@@ -133,8 +135,8 @@ def test_hello_dynamic():
     assert h["heartbeat_s"] == 0 and h["max_rx"] == 4096 and h["fw"].startswith("edge-micropython/")
     assert h["device"]["outbox"] == {"ram": 32, "persistent": 0} and h["device"]["features"] == []
     # The board's own numbering is the document's order.
-    t = e._wire_table()
-    assert [c["name"] for c in t["resources"][0]["commands"]] == ["set_relay", "configure"]
+    t = e._wire_table()  # the declarations themselves, in declaration order
+    assert [c.name for c in t[0]._commands] == ["set_relay", "configure"] and t[0]._events[0].name == "button_pressed"
 
 
 def test_hello_profile_is_small():
@@ -242,10 +244,46 @@ def test_text_on_compact_session_ignored():
     e, r, rel, _ = make()
     logs = []
     e.log = logs.append
-    e._on_message('{"v":2,"type":"ping"}')
-    e._on_message(b"\x03\x00\x01")  # bad length
-    e._on_message(b"\xee\x00\x00")  # unknown opcode
-    assert rel.take() == [] and len(logs) == 3
+    e._on_message('{"v":2,"type":"ping"}')  # the other codec: ignored, not executed
+    e._on_message(b"\xee\x00\x00")  # not a frame a board takes: ignored
+    assert rel.take() == [] and e.ready and len(logs) == 1
+    # A wrong length (spec 3.1, conformance C2): error invalid_frame, then the connection closes.
+    e._on_message(b"\x21\x00\x0a\x00\x00\x00")
+    assert rel.take() == [{"v": 2, "type": "error", "code": "invalid_frame", "message": ""}]
+    assert e._phase == core._WAITING
+
+
+def test_required_field_refused():
+    e, r, rel, calls = make()
+    r.command("needs", {"type": "object", "required": ["b"]}, "read_only", handler=lambda a: calls.append(a))
+    connect(e, rel)
+    rel.send(e, cmd("cmd_req", 30, command="needs", args={"i": 5}))
+    run(e._service())
+    f = rel.take()[0]
+    assert f["type"] == "error" and f["code"] == "invalid_args" and calls == []
+
+
+def test_oversized_result_truncated():
+    e, r, rel, calls = make()
+    r.command("big", None, "read_only", handler=lambda a: {"data": "x" * 70000})
+    connect(e, rel)
+    rel.send(e, cmd("cmd_big", 31, command="big", args={}))
+    run(e._service())
+    a = rel.take()[0]
+    assert a["type"] == "ack" and a["status"] == "done" and a["result_truncated"] is True and "result" not in a
+
+
+def test_profile_refusal_waits():
+    e, r, rel, _ = make(profile=True, ready=False)
+    e._begin()
+    e._start_attempt()
+    e._on_open(rel)
+    rel.take()
+    seen = []
+    e.on_status = lambda st, d: seen.append((st, d))
+    rel.send(e, {"v": 2, "type": "error", "code": "profile_mismatch", "message": "hash"})
+    assert e._phase == core._WAITING and 150000 <= e.retry_delay_ms <= 300000
+    assert (core.INVALID_CAPABILITIES, "profile_mismatch") in seen and e.last_error == "profile_mismatch"
 
 
 def test_profile_typed_values_and_checks():
@@ -270,7 +308,7 @@ def test_profile_typed_values_and_checks():
     e._on_message(bytes(body))
     run(e._service())
     a = rel.take()[0]
-    assert a["error"] == "invalid_args" and calls == []
+    assert a["type"] == "error" and a["code"] == "invalid_args" and calls == []  # refused: not executed
     # Payloads and states are checked against the table when kept.
     assert r.emit_nowait("button_pressed", {"count": 70000}) == core.NOT_ACCEPTED and e.last_error == "invalid_payload"
     assert r.emit_nowait("button_pressed", {"count": 7}) == core.BUFFERED_VOLATILE

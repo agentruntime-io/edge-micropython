@@ -2,7 +2,6 @@
   "urls": [
     ["agentruntime_edge/__init__.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/__init__.py"],
     ["agentruntime_edge/codec_compact.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/codec_compact.py"],
-    ["agentruntime_edge/codec_compact_peer.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/codec_compact_peer.py"],
     ["agentruntime_edge/codec_json.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/codec_json.py"],
     ["agentruntime_edge/codec_typed.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/codec_typed.py"],
     ["agentruntime_edge/core.py", "github:agentruntime-io/edge-micropython/agentruntime_edge/core.py"],

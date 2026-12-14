@@ -2,16 +2,67 @@
 # number, and the fixed positional encoding (spec 6.5 S2): fields in ascending number, big-endian, no keys, a presence
 # bitmap (one bit per optional field, the first optional field in the lowest bit of the first byte) before them;
 # strings and bytes as u8 length + bytes. codec_compact.py imports it on first use: dynamic-mode boards never load it.
+# profile_table() turns a profile's wire table into the numbering the device codec uses.
 # SPDX-License-Identifier: MIT
 import struct
 from binascii import a2b_base64
 
-from .codec_compact import (
-    FrameError, MAX_DEPTH, _int, _b64, _head, _cint, _cfloat, _ctext, write_generic, decode_cbor, json_value,
-)
+from .codec_compact import FrameError, write as write_generic, read as _read
+
+MAX_DEPTH = 16
+
+
+def _b64(b):
+    from binascii import b2a_base64
+
+    return b2a_base64(b).decode().strip()
+
+
+def _head(b, major, n):
+    write_generic(b, n, 0, major)
+
+
+def decode_cbor(b):
+    return _read(b)
+
+
+def json_value(v, depth=0):
+    # A decoded value as JSON (bytes as base64; maps need text keys).
+    if isinstance(v, bytes):
+        return _b64(v)
+    if isinstance(v, float) and v - v != 0:
+        raise FrameError("bad value")
+    if isinstance(v, list):
+        return [json_value(x, depth + 1) for x in v]
+    if isinstance(v, dict):
+        o = {}
+        for k in v:
+            if not isinstance(k, str):
+                raise FrameError("bad map key")
+            o[k] = json_value(v[k], depth + 1)
+        return o
+    return v
+
+
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _cint(b, v):
+    write_generic(b, v)
+
+
+def _cfloat(b, v):
+    write_generic(b, float(v))
+
+
+def _ctext(b, s):
+    write_generic(b, s)
 
 
 def encode_typed(b, spec, obj):
+    if spec is None:
+        raise FrameError("not in the profile")
     typed, enc, fields, mixed = spec
     if enc == "fixed":
         _encode_fixed(b, fields, obj)
@@ -20,6 +71,8 @@ def encode_typed(b, spec, obj):
 
 
 def decode_typed(spec, b):
+    if spec is None:
+        raise FrameError("not in the profile")
     typed, enc, fields, mixed = spec
     if enc == "fixed":
         return _decode_fixed(fields, b)
@@ -324,3 +377,59 @@ def sorted_fields(fs):
         out.append(f)
     out.sort(key=lambda f: f.get("n", 0))
     return out
+
+
+def _enc(x):
+    return "fixed" if x == "fixed" else "cbor"
+
+
+class _N:
+    # A numbered command or event of a profile: what the device codec reads (.name), like the core's declarations.
+    def __init__(self, name):
+        self.name = name
+
+
+class _R:
+    # A resource of a profile in the shape the device codec reads (key, _commands, _events by id - 1, specs).
+    def __init__(self, key):
+        self.key = key
+        self._commands = []
+        self._events = []
+        self.specs = {}
+
+
+def profile_table(t):
+    """A profile's wire table (mode "profile") as the device codec's numbering: a list by resource index."""
+    rs = t.get("resources") or ()
+    out = [None] * (max([r["index"] for r in rs]) + 1 if rs else 0)
+    for r in rs:
+        x = _R(r["key"])
+        for c in r.get("commands") or ():
+            i = c["id"]
+            x._commands.extend([None] * (i - len(x._commands)))
+            x._commands[i - 1] = _N(c["name"])
+            re_ = _enc(c.get("result_encoding"))
+            x.specs[("a", i)] = (True, _enc(c.get("args_encoding")), sorted_fields(c.get("args")), False)
+            x.specs[("r", i)] = (True, re_, sorted_fields(c.get("result")), re_ == "cbor")
+        for e in r.get("events") or ():
+            i = e["id"]
+            x._events.extend([None] * (i - len(x._events)))
+            x._events[i - 1] = _N(e["name"])
+            x.specs[("e", i)] = (True, _enc(e.get("encoding")), sorted_fields(e.get("fields")), False)
+        if r.get("state"):
+            x.specs["s"] = (True, _enc(r.get("state_encoding")), sorted_fields(r["state"]), False)
+        out[r["index"]] = x
+    return out
+
+
+def check(codec, kind, res, name, value):
+    """"" when a command result ("r"), event payload ("e") or state ("s") fits the profile's types, else why not."""
+    try:
+        i, r = codec._num(res)
+        k = "s"
+        if kind != "s":
+            k = (kind, codec._num(0, r._commands if kind == "r" else r._events, name))
+        encode_typed(bytearray(), r.specs.get(k), value if value is not None else {})
+        return ""
+    except (FrameError, KeyError, TypeError, ValueError) as e:
+        return str(e) or "invalid"

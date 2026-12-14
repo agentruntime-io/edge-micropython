@@ -1,5 +1,5 @@
-# A minimal local relay for the compact codec, for trying the library over a real socket before the conformance
-# server has a compact mode. It is not the platform: one connection at a time, no key check, no schema checks.
+# A minimal local relay, for trying the library over a real socket in either codec (the hello picks it: binary
+# compact or JSON text). It is not the platform: one connection at a time, no key check, no schema checks.
 # It answers the hello with a welcome (dynamic numbering from the capability document's order, or the profile table
 # of tests/vectors/compact_frames.json), answers pings, acks every event, and with --command sends set_relay once.
 # Runs on CPython (and the MicroPython unix port):
@@ -8,13 +8,14 @@
 import sys
 
 sys.path.insert(0, ".")
+sys.path.insert(0, "tests")
 
 import asyncio
 import binascii
 import hashlib
 import json
 
-from agentruntime_edge import codec_compact as cc
+import relaycodec as cc
 from agentruntime_edge import ws as _ws
 
 
@@ -58,10 +59,14 @@ async def serve(reader, writer):
     await writer.drain()
     sock = _ws.WebSocket(reader, writer, 1 << 20)
     s = cc.Session()
+    text = [False]  # a JSON session (the hello was a text message)
 
     async def send(m):
-        for f in s.encode(m):
-            writer.write(server_frame(_ws.OP_BINARY, bytes(f)))
+        if text[0]:
+            writer.write(server_frame(_ws.OP_TEXT, json.dumps(m).encode()))
+        else:
+            for f in s.encode(m):
+                writer.write(server_frame(_ws.OP_BINARY, bytes(f)))
         await writer.drain()
 
     seq = [100]
@@ -70,31 +75,31 @@ async def serve(reader, writer):
             msg = await sock.recv()
             if msg is None:
                 continue
-            if isinstance(msg, str):
-                print(json.dumps({"error": "text frame on a compact session", "text": msg[:80]}))
-                break
-            if s.table is None:
-                if msg[0] != cc.OPCODES["hello"]:
+            if s.table is None:  # the hello: it picks the codec and gives the numbering
+                if isinstance(msg, str):
+                    text[0] = True
+                    f = json.loads(msg)
+                    doc = msg  # the document's order numbers the commands and events (spec 2.5)
+                elif msg[0] != cc.OPCODES["hello"]:
                     print(json.dumps({"error": "the first frame is not a compact hello"}))
                     break
-                # Number the session before decoding: the hello carries the profile or the document.
-                f = s.decode(msg)
+                else:
+                    f = s.decode(msg)
+                    doc = json.dumps(f.get("capabilities"))
                 if "profile" in f:
                     with open("tests/vectors/compact_frames.json") as fh:
                         s.set_table(json.load(fh)["tables"]["profile"])
                 else:
-                    text = json.dumps(f["capabilities"])
-                    rs = []
-                    for r in f["capabilities"]["resources"]:
-                        rs.append((r["key"], key_order(text, r.get("commands")), key_order(text, r.get("events"))))
-                    s.set_table(cc.dynamic_table(rs))
+                    s.set_table(cc.dynamic_table([(r["key"], key_order(doc, r.get("commands")),
+                                                   key_order(doc, r.get("events")))
+                                                  for r in f["capabilities"]["resources"]]))
                 print(json.dumps({"bytes": len(msg), "frame": f}))
                 asked = f.get("heartbeat_s") or 120
                 hb = heartbeat or min(240, max(30, asked))
                 accepted = {}
                 for r in s.table.by_key.values():
                     accepted[r.key] = [c[1] for c in r.cmds]
-                await send({"v": 2, "type": "welcome", "endpoint_id": "", "epoch": 1, "generation": 1,
+                await send({"v": 2, "type": "welcome", "endpoint_id": "ep_local", "epoch": 1, "generation": 1,
                             "heartbeat_s": hb, "queued": 0, "accepted": accepted, "pending": {},
                             "limits": {"events_per_s": 10, "event_burst": 50, "replay_per_s": 20,
                                        "replay_burst": 50, "event_window": 8}})
@@ -104,7 +109,10 @@ async def serve(reader, writer):
                                 "epoch": 1, "resource": "relay1", "command": "set_relay", "args": {"on": True},
                                 "ttl_ms": 10000})
                 continue
-            f = s.decode(msg)
+            if isinstance(msg, str) != text[0]:
+                print(json.dumps({"error": "a frame of the other codec mid-session"}))
+                break
+            f = json.loads(msg) if text[0] else s.decode(msg)
             print(json.dumps({"bytes": len(msg), "frame": f}))
             t = f["type"]
             if t == "ping":

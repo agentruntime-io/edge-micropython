@@ -54,7 +54,9 @@ def check_profile(core):
                 return "resource %s: event %s: not in the profile" % (r.key, e.name)
     if core._codec.binary:
         try:
-            core._codec.set_table(t)
+            from .codec_typed import profile_table
+
+            core._codec.res = profile_table(t)
         except Exception as e:
             return "the profile's table is malformed: %s" % e
     return ""

@@ -65,6 +65,8 @@ HEARTBEAT_DEFAULT_S = 120  # H when neither the welcome nor the application says
 HEARTBEAT_GRACE_MS = 30000  # nothing received for H + 30 s: the connection is dead
 CONNECT_TIMEOUT_MS = 30000  # handshake not finished; also no welcome after hello
 MAX_RX_BYTES = 4096  # hello.max_rx with the compact codec: the largest frame body this device accepts
+REFUSAL_MIN_MS = 150000  # a refused profile is retried after 2.5-5 minutes (spec 2.6)
+REFUSAL_MAX_MS = 300000
 MAX_QUEUED_COMMANDS = 16
 MAX_UNSENT_ACKS = 16  # acks of commands that finished while disconnected, sent after the next welcome
 RECEIVE_CAP_BYTES = 16 * 1024  # default largest incoming WebSocket message on MicroPython (D24)
@@ -107,6 +109,7 @@ _CLASSES = ("read_only", "undoable", "final")
 _PRESETS = ("online_only", "queue_until_expiry", "desired_state", "confirmed")
 _CLASS_PRESET = {"read_only": "online_only", "undoable": "queue_until_expiry", "final": "confirmed"}
 _TRANSIENT_RECORD_ERRORS = ("rate_limited", "slow_down", "unavailable", "not_ready")
+_PROFILE_REFUSALS = ("unknown_profile", "profile_mismatch", "profile_not_allowed")
 
 
 def backoff_delay_ms(failures, rnd):
@@ -206,6 +209,17 @@ def _is_awaitable(x):
 
 def _int(v):
     return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _missing(schema, args):
+    # True when the input schema lists a required field that args (a dict) does not have.
+    req = schema.get("required") if isinstance(schema, dict) else None
+    if not isinstance(req, list) or not isinstance(args, dict):
+        return False
+    for k in req:
+        if k not in args:
+            return True
+    return False
 
 
 def _schema(value):
@@ -541,6 +555,7 @@ class Core:
         self._max_rx = max_rx if max_rx else (MAX_RX_BYTES if codec == "compact" else RECEIVE_CAP_BYTES)
         self._hb_ms = (self._heartbeat_s or HEARTBEAT_DEFAULT_S) * 1000  # the applied heartbeat, from the welcome
         self._pinged = False  # a ping went out in the current silence
+        self._refusal = ""  # the profile refusal of this attempt (unknown_profile, profile_mismatch, ...)
         self._resources = []
         self._key = key or ""
         self._host = host
@@ -779,32 +794,36 @@ class Core:
         """The session's numbering: the profile's table, or numbers from declaration order (dynamic mode)."""
         if self._profile is not None:
             return self._table
-        from .codec_compact import dynamic_table
-
-        return dynamic_table([(r.key, [c.name for c in r._commands], [e.name for e in r._events])
-                              for r in self._resources])
+        return self._resources  # the compact codec reads key, _commands and _events (names) in declaration order
 
     def _changed(self):
         # A declaration changed: the document and the numbering are made again when next needed.
         self._doc = None
         if self._codec.binary:
-            self._codec.set_table(None)
+            self._codec.res = None
 
     def _wire(self, force=False):
         c = self._codec
-        if c.binary and (force or c.s.table is None):
-            c.set_table(self._wire_table())
+        if c.binary and (force or c.res is None):
+            t = self._wire_table()
+            if self._profile is not None:
+                from .codec_typed import profile_table
+
+                t = profile_table(t)
+            c.res = t
 
     def _check(self, kind, res, name, value):
-        """"" when a result ("r"), payload ("e") or state ("s") fits the session's numbering and the profile's
-        types (always with JSON), else why not."""
-        if not self._codec.binary:
-            return ""
+        """"" when a result ("r"), payload ("e") or state ("s") fits the profile's types (always in dynamic mode
+        and with JSON), else why not."""
+        if not self._codec.binary or self._profile is None:
+            return ""  # dynamic mode: any JSON value goes (it has been encoded once already)
         try:
             self._wire()
         except Exception as e:
             return str(e) or "no wire table"
-        return self._codec.check(kind, res, name, value)
+        from .codec_typed import check
+
+        return check(self._codec, kind, res, name, value)
 
     def validate(self):
         """Checks the declarations against the platform's rules. Returns "" when valid, else the first problem.
@@ -1121,6 +1140,14 @@ class Core:
             self._status(UNAVAILABLE, "503")
         else:
             self._status(DISCONNECTED, str(http_status) if http_status else self._close_reason)
+        if self._refusal:
+            self._refusal = ""
+            self._close_reason = ""
+            self._hint_ms = None
+            self._wait_ms = REFUSAL_MIN_MS + random32() % (REFUSAL_MAX_MS - REFUSAL_MIN_MS + 1)
+            self._set_phase(_WAITING)
+            self._logf("profile refused; retrying in %d ms", self._wait_ms)
+            return
         hint = self._hint_ms
         self._hint_ms = None
         if hint is not None:
@@ -1191,7 +1218,11 @@ class Core:
             self._logf("%s message on a %s session ignored", "text" if c.binary else "binary", self.codec)
             return
         d = c.decode(msg, self._logf)
-        if d is not None:
+        if d is False:  # a compact frame whose length is wrong: the stream cannot be trusted (spec 3.1)
+            self._logf("compact frame with a wrong length; closing")
+            self._send({"v": PROTOCOL_VERSION, "type": "error", "code": "invalid_frame", "message": ""})
+            self._drop()
+        elif d is not None:
             self._on_frame(d)
 
     _on_text = _on_message
@@ -1217,9 +1248,9 @@ class Core:
                 cid = d.get("id")
                 if isinstance(cid, str) and cid:
                     if d.get("journal") is True:
-                        self._refuse(cid, "journal_busy", "too many commands waiting")
+                        self._refuse(cid, "journal_busy", "too many commands waiting", d)
                     else:
-                        self._send({"v": 2, "type": "ack", "id": cid, "status": "failed", "error": "busy"})
+                        self._send(self._ref({"v": 2, "type": "ack", "id": cid, "status": "failed", "error": "busy"}, d))
                 return
             self._queue.append((d, now, self._conn_welcomed))
         elif t == "event_ack":
@@ -1265,6 +1296,14 @@ class Core:
                     self._pump()
                 return
             self._logf("server error %s: %s", code or "?", d.get("message") or "")
+            if code in _PROFILE_REFUSALS and self._phase == _HELLO:
+                # The profile was refused (spec 2.6): stop this attempt and retry only after 2.5-5 minutes, so a
+                # fleet built against an unpublished version does not hammer the router.
+                self._refusal = code
+                self.last_error = code
+                self._status(INVALID_CAPABILITIES, code)
+                self._drop()
+                return
             self._status(SERVER_ERROR, code)
         elif t == "close":
             reason = d.get("reason")
@@ -1370,11 +1409,11 @@ class Core:
             self._fault(3, d)
         epoch = _int(d.get("epoch"))
         if not ok_conn or self._epoch is None or epoch != self._epoch:
-            return self._refuse(cid, "stale_session", "the command is for another session")
+            return self._refuse(cid, "stale_session", "the command is for another session", d)
         ttl = d.get("ttl_ms")
         if isinstance(ttl, (int, float)) and not isinstance(ttl, bool) and ticks_diff(ticks_ms(), received_at) >= ttl:
-            return self._refuse(cid, "expired", "the admission deadline passed")
-        a = {"v": PROTOCOL_VERSION, "type": "ack", "id": cid}
+            return self._refuse(cid, "expired", "the admission deadline passed", d)
+        a = self._ref({"v": PROTOCOL_VERSION, "type": "ack", "id": cid}, d)
         r = self.find(d.get("resource"))
         if r is None:
             a["status"] = "failed"
@@ -1386,19 +1425,23 @@ class Core:
             # Journal-tracked commands are deduplicated only from the journal, never from the RAM window (4.4).
             i = j.find(cid) if j is not None else -1
             if i >= 0:
-                return self._replay_journal(i)
+                return self._replay_journal(i, d)
         else:
             stored = r._find_answer(cid)
             if stored is not None:
-                return self._send_ack(stored[:-1] + ',"replayed":true}')  # a repeated id: the first answer
+                return self._send_ack(self._ref(stored[:-1] + ',"replayed":true}', d))  # a repeated id: the first answer
         if j is not None and seq <= j.hwm():
-            return self._refuse(cid, "stale_command", "the command is older than the journal's high-water mark")
+            return self._refuse(cid, "stale_command", "the command is older than the journal's high-water mark", d)
         name = d.get("command")
         key = "%s/%s" % (r.key, name)
         if d.get("order") == "latest" and seq < self._latest.get(key, 0):
-            return self._refuse(cid, "superseded", "a newer command of the same kind ran")
+            return self._refuse(cid, "superseded", "a newer command of the same kind ran", d)
         c = r._find_command(name)
         args = d.get("args")
+        if c is not None and (args is False or _missing(c.schema, args)):
+            # Args that do not decode with the profile's types (compact), or without a field the input schema
+            # requires: refused before execution.
+            return self._refuse(cid, "invalid_args", "the arguments do not match the command", d)
         if c is None or (args is not None and not isinstance(args, dict)):
             a["status"] = "failed"
             a["error"] = "unknown_command" if c is None else "invalid_args"
@@ -1409,19 +1452,19 @@ class Core:
         slot = -1
         if jt:
             if j is None or self._unhealthy():
-                return self._refuse(cid, "storage_failed", "no working journal on this device")
+                return self._refuse(cid, "storage_failed", "no working journal on this device", d)
             slot = j.pick()
             if slot < 0:
-                return self._refuse(cid, "journal_full", "every journal slot holds an unresolved command")
+                return self._refuse(cid, "journal_full", "every journal slot holds an unresolved command", d)
             if not self._budget.take(2):
-                return self._refuse(cid, "journal_busy", "the flash write budget is spent; try later")
-            self._send({"v": 2, "type": "stage", "id": cid, "stage": "received"})
+                return self._refuse(cid, "journal_busy", "the flash write budget is spent; try later", d)
+            self._send(self._ref({"v": 2, "type": "stage", "id": cid, "stage": "received"}, d))
             if not j.write_intent(slot, cid, seq, key):
                 self._write_failed()
-                return self._refuse(cid, "storage_failed", "the journal write failed")
+                return self._refuse(cid, "storage_failed", "the journal write failed", d)
             self._fail_at = None
             self._fault(4, d)
-            self._send({"v": 2, "type": "stage", "id": cid, "stage": "executing"})
+            self._send(self._ref({"v": 2, "type": "stage", "id": cid, "stage": "executing"}, d))
         if seq > self._latest.get(key, 0):
             self._latest[key] = seq
         if jt:
@@ -1458,14 +1501,15 @@ class Core:
             a["error"] = "failed"
             self._logf("result of %s is not JSON-encodable", name)
             frame = dumps(a)
+        full = a.get("result")
         if len(frame) > MAX_FRAME_BYTES - 64:
+            # Larger than any frame: answered without the result (result_truncated), status kept.
             a.pop("result", None)
-            a["status"] = "failed"
-            a["error"] = "result_too_large"
+            a["result_truncated"] = True
             frame = dumps(a)
         if jt:
             done = a["status"] == "done"
-            recorded = j.write_outcome(slot, "d" if done else "f", dumps(a["result"]) if done else None,
+            recorded = j.write_outcome(slot, "d" if done else "f", dumps(full) if done else None,
                                        None if done else a["error"])
             if recorded:
                 self._fail_at = None
@@ -1479,14 +1523,14 @@ class Core:
             r._store_answer(cid, frame)
         self._send_ack(frame)
 
-    def _replay_journal(self, i):
+    def _replay_journal(self, i, d):
         ent = self._journal.entry(i)
         cid, st = ent[0], ent[3]
         if st == "x":
             held = self._unrecorded.get(cid)
             if held is not None:  # it finished this boot but its outcome write failed: the held result
-                return self._send_ack(held[:-1] + ',"replayed":true}')
-            return self._send({"v": 2, "type": "stage", "id": cid, "stage": "executing"})
+                return self._send_ack(self._ref(held[:-1] + ',"replayed":true}', d))
+            return self._send(self._ref({"v": 2, "type": "stage", "id": cid, "stage": "executing"}, d))
         if st == "i":
             return self._send_ack(dumps({"v": 2, "type": "outcome", "id": cid, "seq": ent[1], "status": "executing",
                                          "interrupted": True}))
@@ -1495,11 +1539,26 @@ class Core:
         f = '{"v":2,"type":"ack","id":%s,"status":"%s","result":%s,"error":%s,"replayed":true,"recorded":true%s}' % (
             dumps(cid), "done" if done else "failed", result or "null", "null" if err is None else dumps(err),
             ',"result_truncated":true' if rt else "")
-        return self._send_ack(f)
+        return self._send_ack(self._ref(f, d))
 
-    def _refuse(self, cid, code, message):
+    def _refuse(self, cid, code, message, d=None):
         # A refusal before execution: the command definitely did not run (2.3).
-        self._send({"v": 2, "type": "error", "id": cid, "code": code, "message": message})
+        self._send(self._ref({"v": 2, "type": "error", "id": cid, "code": code, "message": message}, d))
+
+    def _ref(self, f, d):
+        """Compact sessions name the attempt by seq, and an ack its command by resource and command (the codec
+        keeps no command memory): adds them from the command d to the frame f (a dict, or JSON text). JSON
+        frames stay as they are."""
+        if not self._codec.binary or d is None:
+            return f
+        seq = _int(d.get("seq")) or 0
+        if isinstance(f, str):  # later keys win when the codec reads the text back
+            return f[:-1] + ',"seq":%d,"resource":%s,"command":%s}' % (seq, dumps(d.get("resource")),
+                                                                           dumps(d.get("command")))
+        f["seq"] = seq
+        f["resource"] = d.get("resource")
+        f["command"] = d.get("command")
+        return f
 
     def _send_ack(self, frame):
         if self._phase == _READY and self._send(frame):
