@@ -11,6 +11,7 @@
 # EDGE_TEST_FAULT=<point>:<kind> arms the first journal-tracked command of the process the same way.
 #   micropython tests/reliability_client.py --store build/rel-store [--host 127.0.0.1] [--port 8787]
 #                                           [--key are_ep_conformance_localtest] [--tls-ca ca.pem] [--seconds 3000]
+#                                           [--codec json|compact]  (default json: the server's compact mode comes later)
 import sys
 
 sys.path.insert(0, __file__.rsplit("/", 2)[0] if "/" in __file__ else "..")
@@ -109,7 +110,8 @@ async def main():
     st = TestState(d + ".state")
     store = TestStore(d)
     edge = Edge(key, host=host, port=port, tls=bool(ca), cadata=cadata, fw="micropython-reliability-1.0", store=store,
-                journal_slots=4, outbox_ram=32, outbox_ram_bytes=8 * 1024, outbox_persistent=16)
+                journal_slots=4, outbox_ram=32, outbox_ram_bytes=8 * 1024, outbox_persistent=16,
+                codec=arg("--codec", "json"))
     t0 = ticks_ms()
 
     def say(line):

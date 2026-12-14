@@ -1,0 +1,81 @@
+{
+  "mode": "profile",
+  "profile": {"number": 901, "version": 1},
+  "resources": [
+    {
+      "index": 0,
+      "key": "relay1",
+      "commands": [
+        {"id": 1, "name": "set_relay",
+         "args": [{"n": 1, "name": "on", "type": "bool", "required": true}],
+         "result": [{"n": 1, "name": "relay", "type": "bool"}],
+         "args_encoding": "fixed", "result_encoding": "fixed"}
+      ],
+      "events": [
+        {"id": 1, "name": "button_pressed", "fields": [{"n": 1, "name": "count", "type": "uint32"}], "encoding": "fixed"}
+      ],
+      "state": [{"n": 1, "name": "relay", "type": "bool"}],
+      "state_encoding": "fixed"
+    },
+    {
+      "index": 1,
+      "key": "types",
+      "commands": [
+        {"id": 1, "name": "echo",
+         "args": [
+           {"n": 1, "name": "b", "type": "bool", "required": true},
+           {"n": 2, "name": "i", "type": "int"},
+           {"n": 3, "name": "i8", "type": "int8"},
+           {"n": 4, "name": "i16", "type": "int16"},
+           {"n": 5, "name": "i32", "type": "int32"},
+           {"n": 6, "name": "i64", "type": "int64"},
+           {"n": 7, "name": "u", "type": "uint"},
+           {"n": 8, "name": "u8", "type": "uint8"},
+           {"n": 9, "name": "u16", "type": "uint16"},
+           {"n": 10, "name": "u32", "type": "uint32"},
+           {"n": 11, "name": "u64", "type": "uint64"},
+           {"n": 12, "name": "f", "type": "float"},
+           {"n": 13, "name": "f32", "type": "float32"},
+           {"n": 14, "name": "f64", "type": "float64"},
+           {"n": 15, "name": "s", "type": "string", "max_len": 64},
+           {"n": 16, "name": "by", "type": "bytes", "max_len": 32},
+           {"n": 17, "name": "e", "type": "enum", "values": ["off", "auto", "on"]},
+           {"n": 18, "name": "arr", "type": "array", "items": {"type": "int16"}, "max_items": 8},
+           {"n": 19, "name": "obj", "type": "object", "fields": [{"n": 1, "name": "x", "type": "int32"}, {"n": 2, "name": "label", "type": "string", "max_len": 16}]},
+           {"n": 20, "name": "any", "type": "any"}
+         ],
+         "result": [
+           {"n": 1, "name": "b", "type": "bool"},
+           {"n": 2, "name": "i", "type": "int"},
+           {"n": 3, "name": "i8", "type": "int8"},
+           {"n": 4, "name": "i16", "type": "int16"},
+           {"n": 5, "name": "i32", "type": "int32"},
+           {"n": 6, "name": "i64", "type": "int64"},
+           {"n": 7, "name": "u", "type": "uint"},
+           {"n": 8, "name": "u8", "type": "uint8"},
+           {"n": 9, "name": "u16", "type": "uint16"},
+           {"n": 10, "name": "u32", "type": "uint32"},
+           {"n": 11, "name": "u64", "type": "uint64"},
+           {"n": 12, "name": "f", "type": "float"},
+           {"n": 13, "name": "f32", "type": "float32"},
+           {"n": 14, "name": "f64", "type": "float64"},
+           {"n": 15, "name": "s", "type": "string", "max_len": 64},
+           {"n": 16, "name": "by", "type": "bytes", "max_len": 32},
+           {"n": 17, "name": "e", "type": "enum", "values": ["off", "auto", "on"]},
+           {"n": 18, "name": "arr", "type": "array", "items": {"type": "int16"}, "max_items": 8},
+           {"n": 19, "name": "obj", "type": "object", "fields": [{"n": 1, "name": "x", "type": "int32"}, {"n": 2, "name": "label", "type": "string", "max_len": 16}]},
+           {"n": 20, "name": "any", "type": "any"}
+         ],
+         "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 2, "name": "mixed",
+         "result": [{"n": 1, "name": "n", "type": "uint8"}],
+         "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 3, "name": "big",
+         "args": [{"n": 1, "name": "bytes", "type": "uint32", "required": true}],
+         "result": [{"n": 1, "name": "data", "type": "string", "max_len": 65535}],
+         "args_encoding": "cbor", "result_encoding": "cbor"}
+      ],
+      "events": []
+    }
+  ]
+}

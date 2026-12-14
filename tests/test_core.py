@@ -41,8 +41,8 @@ class Box:
 RELAY_SCHEMA = {"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]}
 
 
-def make(ready=True, runs=None):
-    e = Core("are_ep_test")
+def make(ready=True, runs=None, **kw):
+    e = Core("are_ep_test", codec="json", **kw)
     r = e.device("relay1", "Living room switch")
     calls = runs if runs is not None else []
 
@@ -120,6 +120,23 @@ def test_capability_document_and_hello():
     e._on_open(box)
     hello = box.take()[0]
     assert hello["v"] == 2 and hello["fw"].startswith("edge-micropython/") and hello["capabilities"] == doc
+    assert hello["heartbeat_s"] == 0 and hello["max_rx"] == 16384  # router default; JSON: the receive cap
+
+
+def test_capability_document_keeps_declaration_order():
+    # Dynamic numbering follows the document's key order (spec 2.5); MicroPython dicts do not keep insertion
+    # order, so the text must.
+    e = Core("k", codec="json")
+    r = e.device("dev")
+    names = ["zeta", "alpha", "mid", "b", "q", "x1", "aa"]
+    for n in names:
+        r.command(n, None, "read_only", handler=lambda a: None)
+        r.event("e_" + n)
+    doc = e.capability_document()
+    at = [doc.index('"%s":' % n) for n in names]
+    assert at == sorted(at), at
+    at = [doc.index('"e_%s":' % n) for n in names]
+    assert at == sorted(at), at
 
 
 def test_validate_rules():
@@ -241,7 +258,7 @@ def test_busy_when_queue_full():
 
 
 def test_async_handler():
-    e = Core("k")
+    e = Core("k", codec="json")
     r = e.device("relay1")
 
     @r.command("slow", None, "read_only")
@@ -393,17 +410,50 @@ def test_timers():
     assert e._phase == core._WAITING  # no welcome within 30 s
     e._start_attempt()
     e._on_open(box)
-    e._on_text(welcome())
-    advance(89999)
+    box.take()
+    e._on_text(welcome())  # no heartbeat_s in the welcome: 120 s
+    assert e.heartbeat_s == 120
+    advance(119999)
     e._tick()
-    assert e.ready
-    e._on_text('{"v":2,"type":"ping"}')
-    advance(89999)
-    e._tick()
-    assert e.ready
+    assert e.ready and box.take() == []
     advance(1)
     e._tick()
-    assert e._phase == core._WAITING  # no frame for 90 s
+    assert box.take() == [{"v": 2, "type": "ping"}]  # 120 s without a frame: the board pings, once
+    advance(29999)
+    e._tick()
+    assert e.ready and box.take() == []
+    e._on_text('{"v":2,"type":"pong"}')  # any frame resets the silence
+    advance(149999)
+    e._tick()
+    assert e.ready and box.take() == [{"v": 2, "type": "ping"}]
+    advance(1)
+    e._tick()
+    assert e._phase == core._WAITING  # nothing for H + 30 s
+
+
+def test_heartbeat_from_welcome_and_hello():
+    e, r, box, _ = make(ready=False, heartbeat_s=60, max_rx=2048)
+    e._begin()
+    e._start_attempt()
+    e._on_open(box)
+    h = box.take()[0]
+    assert h["heartbeat_s"] == 60 and h["max_rx"] == 2048
+    assert e.heartbeat_s == 60  # requested, until the welcome says
+    e._on_text(welcome(heartbeat_s=30))  # the router applies its range
+    assert e.heartbeat_s == 30
+    advance(30000)
+    e._tick()
+    assert box.take() == [{"v": 2, "type": "ping"}]
+    advance(30000)
+    e._tick()
+    assert e._phase == core._WAITING
+    # A server ping is still answered (older relays), and a busy link never pings.
+    e2, r2, box2, _ = make()
+    for _ in range(10):
+        advance(100000)
+        e2._on_text('{"v":2,"type":"ping","id":"x"}')
+        e2._tick()
+    assert all(f["type"] == "pong" for f in box2.take()) and e2.ready
 
 
 class FakeReader:
@@ -474,7 +524,7 @@ def test_ws_recv_fragments_control_frames_and_cap():
     s = ws.WebSocket(FakeReader(data), w, max_size=200)
     assert run(s.recv()) == '{"a":1}'
     assert unmask_client(w.out) == (ws.OP_PONG, b"hi")
-    assert run(s.recv()) is None  # binary
+    assert run(s.recv()) == b"\x00\x01"  # binary: bytes (compact frames)
     assert run(s.recv()) is None and s.dropped == 1  # over the cap: skipped, connection kept
     assert run(s.recv()) == "é"
     try:
@@ -487,6 +537,14 @@ def test_ws_recv_fragments_control_frames_and_cap():
         assert False
     except ws.ClosedError:
         pass
+
+
+def test_ws_send_text_and_binary():
+    w = FakeWriter()
+    s = ws.WebSocket(FakeReader(b""), w)
+    assert s.send('{"a":1}') and unmask_client(w.out) == (ws.OP_TEXT, b'{"a":1}')
+    w.out = b""
+    assert s.send(bytearray(b"\x03\x00\x00")) and unmask_client(w.out) == (ws.OP_BINARY, b"\x03\x00\x00")
 
 
 def test_ws_accept_key():

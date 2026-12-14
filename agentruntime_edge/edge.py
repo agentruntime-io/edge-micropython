@@ -31,10 +31,16 @@ class Edge(Core):
         edge = Edge("are_ep_...")                  # router.agentruntime.io:443, TLS with pinned roots
         relay = edge.device("relay1", "Living room switch")
         ...
-        asyncio.run(edge.run())                    # connect, reconnect, ping, commands, state
+        asyncio.run(edge.run())                    # connect, reconnect, heartbeat, commands, state
 
     tls=False and a host/port are for the local conformance server only. cadata replaces the pinned roots (PEM).
-    max_frame is the largest incoming frame kept (16 KB by default); larger ones are skipped.
+    max_frame is the largest incoming WebSocket message kept (16 KB by default); larger ones are skipped.
+
+    codec "compact" (the default: binary frames, five to ten times smaller than JSON) or "json" (text frames,
+    protocol v2 JSON). profile=(number, version, hash) with table={...} announces a published device profile instead
+    of the capability document (see README, "Profiles"). heartbeat_s asks for the heartbeat (0: the router's default,
+    120 s; it applies 30-240): the board pings after that long without a frame and reconnects 30 s later. max_rx is
+    the largest frame body the board accepts (4096 with the compact codec; max_frame with JSON).
 
     store keeps the command journal, the persistent event records and the boot counter: a directory path or a
     FileStore. The default is "/edge" on the board's file system (littlefs on ESP32 and Pico W); on the unix port and
@@ -47,15 +53,18 @@ class Edge(Core):
     def __init__(self, key, host="router.agentruntime.io", port=443, path="/v1/edge/connect", tls=True, cadata=None,
                  fw=None, max_frame=core.RECEIVE_CAP_BYTES, store=None, journal_slots=core.JOURNAL_SLOTS,
                  outbox_ram=core.OUTBOX_RAM_RECORDS, outbox_ram_bytes=core.OUTBOX_RAM_BYTES,
-                 outbox_persistent=core.OUTBOX_PERSISTENT_RECORDS):
+                 outbox_persistent=core.OUTBOX_PERSISTENT_RECORDS, codec="compact", profile=None, table=None,
+                 heartbeat_s=0, max_rx=None):
         if store is None:
             import sys
 
             store = None if sys.platform in ("linux", "darwin", "win32", "cygwin") else "/edge"
         elif store is False:
             store = None
+        if max_rx is None and codec == "json":
+            max_rx = min(max_frame, 65535)
         Core.__init__(self, key, host, port, path, fw, store, journal_slots, outbox_ram, outbox_ram_bytes,
-                      outbox_persistent)
+                      outbox_persistent, codec, profile, table, heartbeat_s, max_rx)
         self._tls = tls
         self._cadata = cadata
         self._max_frame = max_frame
@@ -135,7 +144,7 @@ class Edge(Core):
         reader = asyncio.create_task(self._reader(sock))
         writer = asyncio.create_task(self._writer(sock))
         try:
-            if self._on_open(sock.send_text):
+            if self._on_open(sock.send):
                 while self._ws is sock and self._phase in (core._HELLO, core._READY):
                     await self._service()
                     self._tick()
@@ -157,13 +166,13 @@ class Edge(Core):
     async def _reader(self, sock):
         try:
             while self._ws is sock:
-                text = await sock.recv()
-                if text is None:
+                msg = await sock.recv()
+                if msg is None:
                     if sock.dropped:
                         self._logf("incoming message over %d bytes skipped", self._max_frame)
                         sock.dropped = 0
                     continue
-                self._on_text(text)
+                self._on_message(msg)
         except Exception as e:
             if self._ws is sock:
                 self._logf("connection lost: %s", _describe(e))

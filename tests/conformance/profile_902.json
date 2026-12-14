@@ -1,0 +1,34 @@
+{
+  "mode": "profile",
+  "profile": {"number": 902, "version": 1},
+  "resources": [
+    {
+      "index": 0,
+      "key": "rel",
+      "commands": [
+        {"id": 1, "name": "pulse", "args": [{"n": 1, "name": "fault", "type": "string", "max_len": 32}, {"n": 2, "name": "level", "type": "any"}],
+         "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 2, "name": "count", "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 3, "name": "slow", "args": [{"n": 1, "name": "ms", "type": "int32"}], "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 4, "name": "level", "args": [{"n": 1, "name": "level", "type": "int32"}], "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 5, "name": "emit_test",
+         "args": [{"n": 1, "name": "event", "type": "string", "required": true, "max_len": 32}, {"n": 2, "name": "n", "type": "uint32"},
+                  {"n": 3, "name": "bytes", "type": "uint32"}, {"n": 4, "name": "pump", "type": "bool"}],
+         "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 6, "name": "status", "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 7, "name": "store_fault", "args": [{"n": 1, "name": "fail", "type": "bool"}], "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 8, "name": "gen", "args": [{"n": 1, "name": "tick_ms", "type": "uint32"}, {"n": 2, "name": "door_ms", "type": "uint32"}],
+         "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 9, "name": "restart", "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 10, "name": "factory_reset", "args_encoding": "cbor", "result_encoding": "cbor"},
+        {"id": 11, "name": "resolver", "args": [{"n": 1, "name": "mode", "type": "string", "max_len": 16}], "args_encoding": "cbor", "result_encoding": "cbor"}
+      ],
+      "events": [
+        {"id": 1, "name": "tick", "fields": [{"n": 1, "name": "i", "type": "uint32"}, {"n": 2, "name": "pad", "type": "string", "max_len": 1024}], "encoding": "cbor"},
+        {"id": 2, "name": "note", "fields": [{"n": 1, "name": "i", "type": "uint32"}, {"n": 2, "name": "pad", "type": "string", "max_len": 1024}], "encoding": "cbor"},
+        {"id": 3, "name": "door", "fields": [{"n": 1, "name": "i", "type": "uint32"}, {"n": 2, "name": "pad", "type": "string", "max_len": 1024}], "encoding": "cbor"},
+        {"id": 4, "name": "alarm", "fields": [{"n": 1, "name": "i", "type": "uint32"}, {"n": 2, "name": "pad", "type": "string", "max_len": 1024}], "encoding": "cbor"}
+      ]
+    }
+  ]
+}

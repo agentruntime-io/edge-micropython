@@ -13,6 +13,12 @@ Pico 2 W. Checked on the MicroPython unix port from the precompiled `.mpy` files
 checks RC1-RC10 over `ws://` (the conformance server's reliability mode does not serve TLS yet). See
 [What has not been checked](#what-has-not-been-checked).
 
+**Compact codec (not released yet).** The main branch adds the compact binary codec and is now the default: frames
+are five to ten times smaller than JSON, the board sends the heartbeat (the router no longer pings), and a board can
+announce a published device profile instead of its capability document. JSON stays available with
+`Edge(codec="json")`. See [Codecs](#codecs-compact-and-json), [Profiles](#profiles) and [Heartbeat](#heartbeat).
+The compact codec needs a router that speaks it; with a router that does not, use `codec="json"`.
+
 It is a port of the [Arduino library](https://github.com/agentruntime-io/edge-arduino) with the same protocol,
 constants and behaviour. Documentation: [Devices overview](https://docs.agentruntime.io/devices/overview),
 [MicroPython library](https://docs.agentruntime.io/devices/micropython),
@@ -34,10 +40,14 @@ From your computer, with the board on USB:
 mpremote mip install github:agentruntime-io/edge-micropython@v0.2.0
 ```
 
-This puts the package `agentruntime_edge` (eight files) in `/lib`. It needs nothing else:
-`asyncio`, `ssl` and `ntptime` are built into the ESP32 and Pico W firmware.
+This puts the package `agentruntime_edge` in `/lib`. It needs nothing else: `asyncio`, `ssl`, `ntptime` and
+`hashlib` are built into the ESP32 and Pico W firmware. Modules that a board does not need are loaded only when
+used: the journal, the file store and the persistent outbox (only with a store), the JSON codec (only with
+`codec="json"`), and typed values and the profile checks (only with a profile). The package holds only the
+board's half of the compact codec; the relay's half, used by the tests, is `tests/relaycodec.py`.
 
-On a board short of RAM, compiling the source at import may run out of memory. Use the precompiled package instead:
+On a board short of RAM, compiling the source at import may run out of memory. Freeze the package into the firmware
+([Frozen firmware](#frozen-firmware)), or use the precompiled package:
 download `agentruntime_edge-0.2.0-mpy6.zip` from the
 [v0.2.0 release](https://github.com/agentruntime-io/edge-micropython/releases/tag/v0.2.0) (`.mpy`
 bytecode files, .mpy version 6, made with mpy-cross 1.24.1; tested on MicroPython 1.24.1 and 1.29.0) and copy its
@@ -79,13 +89,74 @@ def set_relay(args):
 relay.event("button_pressed")
 relay.state({"type": "object", "properties": {"relay": {"type": "boolean"}}})
 
-asyncio.run(edge.run())                             # connect, reconnect, ping, commands, state
+asyncio.run(edge.run())                             # connect, reconnect, heartbeat, commands, state
 # elsewhere, in your own tasks: await relay.emit("button_pressed", {"count": 1}); relay.report({"relay": True})
 ```
 
 Connect Wi-Fi before `edge.run()`: the network is the application's job. A workflow step then calls the `devices`
 tools: `device_command` with `set_relay {"on": true}` switches the relay and returns the device's answer; a device
 trigger on `button_pressed` starts a workflow.
+
+## Codecs: compact and JSON
+
+`Edge(key)` uses the **compact codec**: binary WebSocket messages with a 3-byte header, fixed-width fields and CBOR
+values. `Edge(key, codec="json")` sends protocol v2 JSON text instead, which is easier to read when you debug. The
+first frame (the hello) tells the router which codec the session uses. Handlers, events and state look the same in
+both: dicts keyed by name.
+
+| Frame (relay with a button, one resource) | JSON | Compact |
+|---|---|---|
+| command `set_relay {"on": true}` | 154 B | 29 B (dynamic) or 25 B (profile) |
+| ack `{"relay": true}` | 92 B | 18 B (dynamic) or 12 B (profile) |
+| event `button_pressed {"count": 3}` | 128 B | 18 B (dynamic) or 13 B (profile) |
+| ping / pong | 34 B | 3 B |
+
+In compact sessions the board names a command by its **command key**: the first 8 bytes of SHA-256 of the command
+id, as 16 hex characters. That key is what dedupe, the journal and rechecks use on the board, so a re-sent command is
+still recognised. The command's `id` given to `on_interrupted` is that key.
+
+The board states the largest frame body it accepts in the hello (`max_rx`, 4096 B by default with compact; the
+receive cap `max_frame` with JSON). The router splits welcomes and recheck batches to fit.
+
+## Profiles
+
+Without a profile the hello carries the capability document built from your declarations (dynamic description).
+In compact sessions the numbers of resources, commands and events come from the order you declare them in.
+
+A **profile** is a published, numbered version of that document, kept in the platform's profile registry. A board
+built against one announces only its number, version and hash: for the relay example the compact hello drops from
+367 B to 104 B, and values can use the profile's fixed field types. Pass the profile and its wire table:
+
+```python
+PROFILE = (1042, 3, "924d33601fda955e")             # number, version, 8-byte wire hash (bytes or 16 hex characters)
+TABLE = {"mode": "profile", "resources": [{"index": 0, "key": "relay1",
+    "commands": [{"id": 1, "name": "set_relay", "args": [{"n": 1, "name": "on", "type": "bool", "required": True}],
+                  "result": [{"n": 1, "name": "relay", "type": "bool"}], "args_encoding": "fixed",
+                  "result_encoding": "fixed"}],
+    "events": [{"id": 1, "name": "button_pressed", "fields": [{"n": 1, "name": "count", "type": "uint16"}],
+                "encoding": "fixed"}],
+    "state": [{"n": 1, "name": "relay", "type": "bool"}], "state_encoding": "fixed"}]}
+
+edge = Edge("are_…", profile=PROFILE, table=TABLE)
+relay = edge.device("relay1")
+relay.command("set_relay", handler=set_relay)       # schemas are optional with a profile
+relay.event("button_pressed")                       # declare durability and overflow here as usual
+```
+
+The table has the shape of the profile's wire table (see `tests/vectors/compact_frames.json`, `tables.profile`).
+It gives the handlers their names: they still get and return dicts keyed by name. Before connecting, `validate()`
+checks that every declared resource, command and event is in the table. A payload or state that does not fit the
+profile's types is refused when you emit or report it (`not_accepted` / `False`, `last_error` `invalid_payload` or
+`invalid_state`); a handler result that does not fit is answered `failed` with the error `invalid_result`. A profile
+also works with `codec="json"` (the hello then carries `profile` instead of `capabilities`).
+
+## Heartbeat
+
+The board, not the router, keeps the connection alive. When it has received nothing for `H` seconds it sends a
+ping, and when nothing arrives for `H` + 30 seconds it reconnects. Any frame counts, so a busy connection sends no
+pings. The board asks for `H` in the hello (`Edge(heartbeat_s=…)`, 0 by default: the router's default of 120 s);
+the router applies 30-240 s and says which in the welcome (`edge.heartbeat_s`). A ping the router sends is still
+answered.
 
 ## What the library does for you
 
@@ -124,6 +195,8 @@ trigger on `button_pressed` starts a workflow.
   Pico W builds check certificate dates, so when the clock looks unset (before 2025) the library sets it with
   `ntptime` before connecting, and carries on (and retries with backoff) if NTP fails.
 - Skips incoming messages over 16 KB (`Edge(max_frame=…)` to change) without dropping the connection.
+- Sends a ping after `H` seconds without a frame from the router and reconnects after `H` + 30 s
+  ([Heartbeat](#heartbeat)).
 
 Make physical commands idempotent (set on or off, never toggle) where you can. For one-shot actions that must not
 run twice (dispense, unlock), declare them `final` or `delivery="confirmed"`: the platform then tracks them through
@@ -143,7 +216,7 @@ reset.
 
 | Call | |
 |---|---|
-| `Edge(key, host="router.agentruntime.io", port=443, path="/v1/edge/connect", tls=True, cadata=None, fw=None, max_frame=16384, store=None, journal_slots=16, outbox_ram=32, outbox_ram_bytes=8192, outbox_persistent=64)` | `tls=False` only for the local conformance server; `cadata` (PEM) replaces the pinned roots; `store` see [Storage](#storage) |
+| `Edge(key, host="router.agentruntime.io", port=443, path="/v1/edge/connect", tls=True, cadata=None, fw=None, max_frame=16384, store=None, journal_slots=16, outbox_ram=32, outbox_ram_bytes=8192, outbox_persistent=64, codec="compact", profile=None, table=None, heartbeat_s=0, max_rx=None)` | `tls=False` only for the local conformance server; `cadata` (PEM) replaces the pinned roots; `store` see [Storage](#storage); `codec` `"compact"` or `"json"`; `profile` and `table` see [Profiles](#profiles); `heartbeat_s` see [Heartbeat](#heartbeat); `max_rx` the largest frame body accepted (4096 with compact) |
 | `edge.device(key, name=None)` → `Resource` | Declare a device (keys match `^[a-z][a-z0-9_]{0,62}$`) |
 | `@r.command(name, input_schema=None, cls="final", description=None, delivery=None, max_queue_s=None, tracking=None, retry=None, max_trigger_age_s=None)` | Decorator; or `r.command(name, schema, cls, handler=fn)`. `cls`: `read_only`, `undoable` or `final`. The handler gets the arguments (a dict) and returns a dict (or `None`); raise to fail with the exception text as the error. `delivery`: `online_only`, `queue_until_expiry`, `desired_state` or `confirmed` (default by class); `tracking="journal"` and `retry="never"` make it stricter |
 | `r.event(name, payload_schema={"type": "object"}, description=None, durability=None, fallback=None, overflow=None, max_age_s=None)` | `durability`: `ram` (default) or `persistent`; `fallback="ram"` (persistent events only); `overflow`: `drop_oldest` (default) or `drop_newest`; `max_age_s` 1-604800 |
@@ -155,37 +228,118 @@ reset.
 | `await edge.run()`, `edge.start()` (a task), `edge.stop()` | Run the connection |
 | `edge.ready`, `edge.stopped`, `edge.accepted(device, command=None)`, `edge.pending(…)`, `edge.unavailable(device, command)` | Connection and approval state; `unavailable` gives the platform's reason (for example `journal_required`) |
 | `edge.storage_health()`, `edge.generation`, `edge.boot`, `edge.epoch`, `edge.wipe_store()` | Storage health block, identity, factory reset |
+| `edge.codec`, `edge.heartbeat_s` | `"compact"` or `"json"`; the heartbeat in use (the welcome's) |
 | `edge.on_status = fn(status, detail)`, `edge.log = fn(line)`, `edge.last_error`, `edge.endpoint_id` | Diagnostics. Status values are the constants `CONNECTING`, `CONNECTED`, `READY`, `DISCONNECTED`, `UNAUTHORIZED`, `UNAVAILABLE`, `REVOKED`, `INVALID_CAPABILITIES`, `SERVER_ERROR` |
 | `edge.set_key(key)`, `edge.capability_document()`, `edge.validate()` | |
 
 New or changed commands after the first connection wait for an admin's approval in the Console; until then
 `edge.pending("relay1", "set_relay")` is true and the platform does not send that command.
 
+## Frozen firmware
+
+Freezing the package builds its bytecode into the firmware: it runs from flash and does not use heap for code. This
+is the way to fit the library on an ESP32 without PSRAM. You need the MicroPython source and the port's toolchain
+(ESP-IDF for ESP32, the Pico SDK toolchain for RP2); see the port's README in the MicroPython repository.
+
+1. Put this repository's `agentruntime_edge` folder next to a `manifest.py`:
+
+   ```python
+   # manifest.py for ESP32 (board ESP32_GENERIC)
+   include("$(MPY_DIR)/ports/esp32/boards/manifest.py")
+   package("agentruntime_edge")
+   ```
+
+   For a Raspberry Pi Pico W (board RPI_PICO_W) include that port's manifest instead:
+
+   ```python
+   include("$(MPY_DIR)/ports/rp2/boards/manifest.py")
+   package("agentruntime_edge")
+   ```
+
+   `package()` looks for the folder next to the manifest; add `base_path="…"` if it is elsewhere.
+
+2. Build and flash with the manifest:
+
+   ```sh
+   make -C mpy-cross
+   # ESP32 (with ESP-IDF set up); then flash with: make BOARD=ESP32_GENERIC deploy
+   cd ports/esp32 && make BOARD=ESP32_GENERIC submodules && make BOARD=ESP32_GENERIC FROZEN_MANIFEST=/path/to/manifest.py
+   # Pico W; then copy build-RPI_PICO_W/firmware.uf2 to the board in BOOTSEL mode
+   cd ports/rp2 && make BOARD=RPI_PICO_W submodules && make BOARD=RPI_PICO_W FROZEN_MANIFEST=/path/to/manifest.py
+   ```
+
+   The unix port takes the same `FROZEN_MANIFEST` (include `$(PORT_DIR)/variants/standard/manifest.py` instead),
+   which is how the frozen figures in [Memory](#memory) were measured.
+
+3. Do not also copy the package to `/lib`: a copy on the file system is found first and loaded into RAM.
+
+Prebuilt firmware is not published yet. The recipe was checked only on the unix port (see [Memory](#memory)); no
+ESP32 or Pico W firmware was built.
+
+## Memory
+
+Measured on the 64-bit MicroPython 1.24.1 unix port with `tests/heap_check.py`: `gc.mem_alloc()` after
+`import asyncio, gc`, then after `from agentruntime_edge import Edge`, then after the demo device (one resource,
+one command, one event, state, `store=False`) is connected to `tests/compact_relay.py` (the same local relay for both
+codecs). 64-bit builds use more heap than an ESP32 or a Pico W, so compare the rows with each other rather than with
+a board's free heap.
+
+| Package loaded from: import / connected | 0.2.0, JSON | this version, JSON | this version, compact |
+|---|---|---|---|
+| `.py` source | 77.5 / 89.8 KB | 75.5 / 89.8 KB | 75.5 / 103.8 KB |
+| `.mpy` files (mpy-cross 1.24.1) | 70.4 / 82.6 KB | 68.1 / 82.1 KB | 68.1 / 103.7 KB |
+| `.mpy` files, `mpy-cross -O3` | 68.4 / 80.5 KB | 66.2 / 80.2 KB | 66.2 / 101.3 KB |
+| frozen into the firmware | 18.2 / 30.4 KB | 16.9 / 30.3 KB | 16.9 / 30.2 KB |
+
+**Frozen, compact costs no more heap than JSON.** The compact codec keeps no per-session state and is a handful of
+functions, so frozen it costs about what the JSON codec does. **From `.py` or `.mpy` files it costs about 21 KB
+more**: MicroPython copies a module's bytecode into the heap when it loads it from the file system, and the JSON
+codec's work is done by the built-in `json` module, which takes no heap. On a board short of RAM, freeze the package
+([Frozen firmware](#frozen-firmware)); MicroPython 1.25 and later can also run `.mpy` files from flash through ROMFS
+on ports that support it (not tried here). The frames themselves are five to ten times smaller than JSON.
+
 ## Conformance server
 
 The conformance server lives in the Arduino library's repository
 ([`conformance/`](https://github.com/agentruntime-io/edge-arduino/tree/main/conformance), Go). It plays the platform on
-your desk and runs the checks of the compatibility checklist, and in `-reliability` mode the reliability checks
-RC1-RC10 (journal, outbox, epoch, deadlines, drain). To run it against this library on the MicroPython
-unix port, with both repositories side by side:
+your desk: the checks of the compatibility checklist, with `-compact` the codec checks C1-C11, and with
+`-reliability` the reliability checks RC1-RC10 (journal, outbox, epoch, deadlines, drain). A server with the compact
+codec runs each group once per codec and starts the client itself for every pass, adding the pass's flags
+(`--codec`, `--compact-checks`, `--profile N`, `--profile-hash`, `--max-rx`, `--reliability --store DIR`);
+`tests/conformance_client.py` takes all of them. To run it against this library on the MicroPython unix port, with
+both repositories side by side:
 
 ```sh
 git clone https://github.com/agentruntime-io/edge-arduino ../edge-arduino
-scripts/run-conformance.sh                       # quick run, about a minute (needs Go and micropython on PATH)
-MICROPYTHON=python3 scripts/run-conformance.sh   # the same on CPython
-RELIABILITY=1 scripts/run-conformance.sh         # the reliability checks RC1-RC10, about 5 minutes; TLS=1 for wss://
+scripts/run-conformance.sh                       # the checklist, JSON then compact (needs Go and micropython on PATH)
+COMPACT=1 scripts/run-conformance.sh             # the codec checks C1-C11, both codecs, about 10 minutes
+RELIABILITY=1 scripts/run-conformance.sh         # the reliability checks RC1-RC10, both codecs, about 10 minutes
+CODEC=json scripts/run-conformance.sh            # one codec only; MICROPYTHON=python3 to run on CPython; TLS=1 for wss://
 ```
 
+With an older server (no `-client` flag) the script starts the client itself, in JSON.
+
 To test a board against it: `go run . -quick -addr 0.0.0.0:8787` in `conformance/`, then set `TEST_SERVER` in the
-example to your computer's address. The key `are_ep_conformance_localtest` is a fixed test value for the local server
-only; it is not an AgentRuntime key and works nowhere else. Type `b` and Enter in the REPL console for the burst.
+example to your computer's address (the example then uses `codec="json"`). The key `are_ep_conformance_localtest` is
+a fixed test value for the local server only; it is not an AgentRuntime key and works nowhere else. Type `b` and
+Enter in the REPL console for the burst.
+
+`tests/compact_relay.py` is a minimal local relay for either codec (no key check, no schema checks), for trying a
+session over a real socket: `python3 tests/compact_relay.py --command`, then
+`micropython tests/conformance_client.py --port 8793 --codec compact`.
 
 ## Tests
 
 ```sh
-scripts/run-tests.sh            # unit tests (core, journal, outbox, WebSocket framing) on CPython and the unix port
+scripts/run-tests.sh            # unit tests (codec and golden vectors, core in both codecs, journal, outbox,
+                                # WebSocket framing) on CPython and the unix port
 scripts/run-conformance.sh      # the library over real sockets against the conformance server
 ```
+
+The golden vectors in `tests/vectors/compact_frames.json` come from agentruntime-mcp-go (`relay/edgecodec`): the
+library's codec must encode each frame a board sends to exactly its bytes and decode each frame it receives, and
+`tests/relaycodec.py` (the relay's side) must do both for every frame. `tests/conformance/profile_901.json` and
+`profile_902.json` are the conformance server's test profiles.
 
 To build the unix port: clone [micropython](https://github.com/micropython/micropython) at v1.24.1 or newer, then
 `make -C mpy-cross && make -C ports/unix submodules && make -C ports/unix`.
@@ -194,8 +348,11 @@ To build the unix port: clone [micropython](https://github.com/micropython/micro
 
 - Nothing has run on an ESP32 or a Pico W yet: memory use (TLS plus the heap on an ESP32 without PSRAM), TLS inside
   asyncio on those ports, `ntptime` at boot, littlefs behaviour on a power cut during a write, and the example's pins
-  and button are untested. On the 32-bit unix port the package takes about 52 KB of heap when imported from `.mpy`
-  files (56 KB from source), and a full journal and outbox (16 + 32 + 64 records, default sizes) about 25 KB more.
+  and button are untested. See [Memory](#memory) for the unix-port figures; a full journal and outbox (16 + 32 + 64
+  records, default sizes) take about 25 KB more.
+- The compact codec has been checked against the golden vectors, the conformance server (checklist, C1-C11 and
+  RC1-RC10 in both codecs) and a local relay, not against the live router. Frozen firmware was built only for the
+  unix port.
 - The full one-hour conformance soak, the one-hour reliability outage (`-outage 1h`; the quick run uses 2 minutes),
   and the live validation case against `router.agentruntime.io` with a real endpoint, have not been run.
 - `sleep()` and `idle()` (sleepy devices) are not in this library.

@@ -4,42 +4,15 @@
 # A store keeps a few small named text records across restarts: the journal header ("jh"), journal slots ("j0"...),
 # outbox slots ("o0"...) and the boot counter ("boot"). FileStore keeps them as files in a directory on the board's
 # file system (littlefs on ESP32 and rp2, any directory on the unix port); every write goes to a temporary file that is
-# then renamed over the record, so a power cut leaves either the old record or the new one. MemoryStore keeps them in
-# RAM: it is not persistent, so a board using it announces no journal and no persistent outbox.
+# then renamed over the record, so a power cut leaves either the old record or the new one. MemoryStore (in core.py,
+# also importable from here) keeps them in RAM: it is not persistent, so a board using it announces no journal and no
+# persistent outbox. This module is imported on first use (a store path or FileStore).
 import os
 
 _replace = getattr(os, "replace", os.rename)  # CPython on Windows: rename does not overwrite
 
 
-class MemoryStore:
-    """Records in RAM. Not persistent: no journal and no persistent outbox (journal-tracked commands are
-    unavailable on the platform side, persistent events need fallback="ram")."""
-
-    persistent = False
-
-    def __init__(self):
-        self._d = {}
-
-    def open(self):
-        return True
-
-    def read(self, name):
-        return self._d.get(name)
-
-    def write(self, name, text):
-        self._d[name] = text
-        return True
-
-    def remove(self, name):
-        self._d.pop(name, None)
-        return True
-
-    def names(self):
-        return list(self._d)
-
-    def wipe(self):
-        self._d = {}
-        return True
+from .core import MemoryStore  # noqa: F401 - kept here too for older imports
 
 
 class FileStore:

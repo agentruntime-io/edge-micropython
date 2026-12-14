@@ -23,8 +23,23 @@ from .core import (
     REJECTED_RATE,
     NOT_ACCEPTED,
     ok,
+    MemoryStore,
 )
-from .store import FileStore, MemoryStore
 from .edge import Edge
 
 __version__ = VERSION
+
+
+def __getattr__(name):
+    # FileStore on first use, so a board with store=False never loads store.py.
+    if name == "FileStore":
+        from .store import FileStore
+
+        return FileStore
+    # MicroPython asks here before it imports a submodule named in "from agentruntime_edge import tls".
+    if name[:2] == "__":
+        raise AttributeError(name)
+    try:
+        return __import__(__name__ + "." + name, None, None, (name,))
+    except ImportError:
+        raise AttributeError(name)
