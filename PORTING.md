@@ -160,7 +160,7 @@ before execution are `error` frames naming the command id, each meaning "not exe
   for every name in `from agentruntime_edge import tls` before MicroPython imports the submodule; it must import the
   submodule itself, or the import fails. CPython imports the submodule after an `AttributeError`.
 - Code loaded from `.mpy` files lives on the heap; frozen code does not. On the 64-bit unix port the compact codec's
-  module takes about 37 KB of heap from `.mpy` and about 8 KB frozen (see the README's Memory section).
+  module takes about 36 KB of heap from `.mpy` and about 7 KB frozen (see the README's Memory section).
 - `SSLContext.load_verify_locations(cadata=…)` takes one DER certificate per call. The unix port refuses PEM
   (`invalid cert`; tested on 1.24.1), and the Pico W build uses the same mbedTLS configuration without a PEM parser,
   so the roots are stored as base64 and loaded one by one; `Edge(cadata=…)` accepts PEM and converts it.

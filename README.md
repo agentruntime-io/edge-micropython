@@ -285,11 +285,11 @@ so compare the rows with each other rather than with a board's free heap.
 
 | Package loaded from | 0.2.0, JSON | this version, JSON | this version, compact |
 |---|---|---|---|
-| `.py` source: import / connected | 77.5 KB / 90.0 KB | 74.1 KB / 88.7 KB | 74.1 KB / 118.8 KB |
-| `.mpy` files: import / connected | 70.4 KB / 82.8 KB | 66.8 KB / 81.2 KB | 66.8 KB / 118.7 KB |
-| frozen into the firmware: import / connected | 18.2 KB / 30.6 KB | 16.8 KB / 30.4 KB | 16.8 KB / 38.4 KB |
+| `.py` source: import / connected | 77.5 KB / 90.0 KB | 74.1 KB / 88.7 KB | 74.1 KB / 117.7 KB |
+| `.mpy` files: import / connected | 70.4 KB / 82.8 KB | 66.8 KB / 81.2 KB | 66.8 KB / 117.3 KB |
+| frozen into the firmware: import / connected | 18.2 KB / 30.6 KB | 16.8 KB / 30.4 KB | 16.8 KB / 37.8 KB |
 
-The compact codec's code costs about 37 KB of heap when loaded from `.mpy` files and about 8 KB when frozen; the
+The compact codec's code costs about 36 KB of heap when loaded from `.mpy` files and about 7 KB when frozen; the
 frames it sends and receives are five to ten times smaller than JSON. On a board short of RAM, freeze the package.
 
 ## Conformance server

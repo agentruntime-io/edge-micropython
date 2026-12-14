@@ -324,5 +324,3 @@ def sorted_fields(fs):
         out.append(f)
     out.sort(key=lambda f: f.get("n", 0))
     return out
-
-
