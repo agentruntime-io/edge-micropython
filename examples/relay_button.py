@@ -44,9 +44,11 @@ def connect_wifi():
 
 connect_wifi()
 if TEST_SERVER:
-    edge = Edge("are_ep_conformance_localtest", host=TEST_SERVER, port=8787, tls=False)
+    # The conformance server speaks JSON for now (its compact mode comes later).
+    edge = Edge("are_ep_conformance_localtest", host=TEST_SERVER, port=8787, tls=False, codec="json")
 else:
-    edge = Edge(EDGE_KEY)  # router.agentruntime.io:443, TLS with pinned roots; sets the clock with NTP if unset
+    # router.agentruntime.io:443, TLS with pinned roots, compact frames; sets the clock with NTP if unset
+    edge = Edge(EDGE_KEY)
 edge.on_status = lambda s, detail: print("edge:", s, detail)
 relay = edge.device("relay1", "Living room switch")
 
@@ -100,7 +102,7 @@ async def watch_console():
 
 async def main():
     relay.report({"relay": bool(relay_pin.value())})
-    edge.start()  # connect, reconnect, ping, commands, state
+    edge.start()  # connect, reconnect, heartbeat, commands, state
     asyncio.create_task(watch_button())
     try:
         asyncio.create_task(watch_console())

@@ -8,7 +8,9 @@
 # rate limits; this module keeps them, applies the capacity and overflow rules and keeps the drop reports.
 #
 # A record is a short list (MicroPython has no __slots__, so a class instance would carry a dict): see the R_
-# indexes. A persistent record keeps no text in RAM; it is read back from its slot when it is sent.
+# indexes. A persistent record keeps no text in RAM; it is read back from its slot when it is sent. Writing and
+# loading persistent records is in outbox_store.py, imported on first use: a board without a persistent store never
+# loads it.
 import json
 
 try:
@@ -85,26 +87,9 @@ class Outbox:
 
     def load(self):
         """Reads the persistent records left from earlier boots: they keep their ids and are replayed."""
-        loaded = []
-        for i in range(self.pers_n):
-            t = self.store.read("o%d" % i)
-            if not t:
-                continue
-            try:
-                d = json.loads(t)
-                g, b, h = parse_id(d["id"])
-                typ = d["type"]
-                kind = "d" if typ == "events_dropped" else ("s" if typ == "state" else "e")
-                drop = [d["ranges"], d["count"], d["reason"], False] if kind == "d" else None
-                r = [g, b, h, kind, d.get("resource"), d.get("event"), None, None, i, None, -1, 0, None, drop]
-            except Exception:
-                self.store.remove("o%d" % i)
-                continue
-            self.free.remove(i)
-            self.n_pers += 1
-            loaded.append(r)
-        loaded.sort(key=lambda r: (r[R_G], r[R_B], r[R_H]))
-        self.recs = loaded + self.recs
+        from .outbox_store import load
+
+        load(self)
 
     # -- text ----------------------------------------------------------------------------------------------------------
 
@@ -131,34 +116,14 @@ class Outbox:
         r = None
         fb = False
         if persistent:
-            out = None
             if self.pers_n == 0:
                 out = STORAGE_FAILED
-            elif size > PERSISTENT_RECORD_BYTES:
-                out = REJECTED_SIZE
-            elif self.budget.left() < 2:  # the write, and the delete after the ack
-                out = REJECTED_BUDGET
-            elif self.n_pers >= self.pers_n and (overflow == "drop_newest" or not self._evict(kind, res, ev, True, now)):
-                return REJECTED_CAPACITY  # capacity has its own rule; fallback is for budget, size and flash failures
             else:
-                self.budget.take(2)
-                r = self._rec(kind, res, ev, rest, max_age, now, w)
-                slot = self.free.pop(0)
-                text = "{" + self.body(r) + "}"
-                if len(text) <= PERSISTENT_RECORD_BYTES and self.store.write("o%d" % slot, text):
-                    self.fail_at = None
-                    r[R_SLOT] = slot
-                    r[R_REST] = None  # the text is in flash now
-                    self.n_pers += 1
-                    self.recs.append(r)
-                    return PERSISTED
-                self.free.insert(0, slot)
-                if len(text) > PERSISTENT_RECORD_BYTES:
-                    out = REJECTED_SIZE
-                else:
-                    self.write_failures += 1
-                    self.fail_at = now
-                    out = STORAGE_FAILED
+                from .outbox_store import add
+
+                out, r = add(self, kind, res, ev, rest, size, overflow, max_age, now, w)
+            if out == PERSISTED or out == REJECTED_CAPACITY:
+                return out
             if fallback != "ram":
                 if r is not None and self.undo_id is not None:
                     self.undo_id(r[R_H])
@@ -235,34 +200,9 @@ class Outbox:
         """Writes drop reports that cover persistent records, at most once a minute."""
         if self.pers_n == 0 or (self._drop_written is not None and ticks_diff(now, self._drop_written) < DROP_WRITE_MS):
             return
-        for d in self.drops.values():
-            x = d[R_DROP]
-            if not x[3]:
-                continue
-            new = d[R_SLOT] < 0
-            if new:
-                if not self.free or not self.budget.take(2):
-                    continue
-                slot = self.free.pop(0)
-            else:
-                if not self.budget.take(1):
-                    continue
-                slot = d[R_SLOT]
-            text = "{" + self.body(d) + "}"
-            self._drop_written = now
-            x[3] = False
-            if len(text) <= PERSISTENT_RECORD_BYTES and self.store.write("o%d" % slot, text):
-                self.fail_at = None
-                if new:
-                    d[R_SLOT] = slot
-                    self.n_pers += 1
-            else:
-                if new:
-                    self.free.insert(0, slot)
-                if len(text) <= PERSISTENT_RECORD_BYTES:
-                    self.write_failures += 1
-                    self.fail_at = now
-            return  # one write per call
+        from .outbox_store import flush_drops
+
+        flush_drops(self, now)
 
     def sending(self, r):
         """A drop report is being sent: it stops collecting (later drops start a new one)."""

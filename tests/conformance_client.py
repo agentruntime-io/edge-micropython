@@ -2,6 +2,7 @@
 # Runs on the MicroPython unix port (and on CPython):
 #   micropython tests/conformance_client.py [--host 127.0.0.1] [--port 8787] [--key are_ep_conformance_localtest]
 #                                           [--tls-ca ca.pem]   (wss://: the server runs with -tls-cert/-tls-key)
+#                                           [--codec json|compact]  (default json: the server's compact mode comes later)
 # After every welcome it reports its state and presses the button once; it applies a desired relay state; after the
 # first welcome it also emits a burst of 100 events as fast as it can, yielding to the connection between them (the
 # library sends 50 at once, then 10 per second, within the window of 8 unacked; the rest are refused rejected_rate). It exits after a
@@ -46,7 +47,8 @@ async def main():
     if ca:
         with open(ca) as f:
             cadata = f.read()
-    edge = Edge(key, host=host, port=port, tls=bool(ca), cadata=cadata, fw="micropython-demo-1.0")
+    edge = Edge(key, host=host, port=port, tls=bool(ca), cadata=cadata, fw="micropython-demo-1.0",
+                codec=arg("--codec", "json"))
     t0 = ticks_ms()
 
     def say(line):

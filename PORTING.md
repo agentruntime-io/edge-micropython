@@ -4,7 +4,8 @@ This library is a port of the protocol core of the [Arduino library](https://git
 (`src/edge/EdgeClient.cpp`) to MicroPython. The protocol itself (frames, rules, the capability document and the
 conformance checklist) is described in that repository's
 [PORTING.md](https://github.com/agentruntime-io/edge-arduino/blob/main/PORTING.md); this file covers what is
-specific to this port and the constants both libraries must share.
+specific to this port and the constants both libraries must share. The compact codec is a port of
+agentruntime-mcp-go `relay/edgecodec` (the relay's codec), checked against its golden vectors.
 
 ## Shared constants
 
@@ -12,7 +13,10 @@ Both libraries use these values. A change to one is a change to both, and to the
 
 | Constant | Value | Arduino (`EdgeProtocol::`) | MicroPython (`agentruntime_edge.core`) |
 |---|---|---|---|
-| Protocol version | 2 (every frame carries `"v":2`; v1 is refused) | `kProtocolVersion` | `PROTOCOL_VERSION` |
+| Protocol version | 2 (every JSON frame carries `"v":2`; v1 is refused) | `kProtocolVersion` | `PROTOCOL_VERSION` |
+| Codec | compact by default (binary messages, `codec_version` 1); JSON with `codec="json"`. The hello's first byte picks it: `0x01` compact, `{` JSON | | `Edge(codec=…)`, `codec_compact.CODEC_VERSION` |
+| Largest compact frame body | 65,534 B (0xFFFF marks the extended length, which only MCP frames may use) | | `codec_compact.MAX_BODY` |
+| `hello.max_rx` | the largest frame body the board accepts: 4096 B with compact, the receive cap with JSON | | `MAX_RX_BYTES`, `Edge(max_rx=…)` |
 | Largest frame, both directions | 64 KB | `kMaxFrameBytes` | `MAX_FRAME_BYTES` |
 | Capability document | 128 KB (and the `hello` frame 64 KB) | `kMaxDocumentBytes` | `MAX_DOCUMENT_BYTES` |
 | Each JSON Schema | 16 KB | `kMaxSchemaBytes` | `MAX_SCHEMA_BYTES` |
@@ -31,7 +35,8 @@ Both libraries use these values. A change to one is a change to both, and to the
 | Drop reports covering persistent records | written to flash at most once a minute | | `outbox.DROP_WRITE_MS` |
 | State | at most 1 per second per resource, latest wins, re-sent after each welcome | `kStateIntervalMs` | `STATE_INTERVAL_MS` |
 | Backoff | after n failures (n = 0 after a welcome) wait uniform [cap/2, cap], cap = min(60 s, 2^(n+1) s), never under 1 s | `kBackoffMinMs`, `kBackoffMaxMs`, `backoffDelayMs()` | `BACKOFF_MIN_MS`, `BACKOFF_MAX_MS`, `backoff_delay_ms()` |
-| No frame from the server | 90 s, then reconnect | `kIdleTimeoutMs` | `IDLE_TIMEOUT_MS` |
+| Heartbeat `H` | asked in `hello.heartbeat_s` (0: the router's default), applied by the router (default 120 s, range 30-240) and given in `welcome.heartbeat_s` | | `HEARTBEAT_DEFAULT_S`, `Edge(heartbeat_s=…)` |
+| Nothing received | after `H`: the board sends one ping; after `H` + 30 s: reconnect. Any frame counts. The router no longer pings (a ping it sends is still answered) | | `HEARTBEAT_GRACE_MS` |
 | Handshake; welcome after hello | 30 s each | `kConnectTimeoutMs` | `CONNECT_TIMEOUT_MS` |
 | Commands waiting on the device | 16, more are answered `busy` | `kMaxQueuedCommands` | `MAX_QUEUED_COMMANDS` |
 | `ttl_ms` | expired when ms since the device received the command ≥ `ttl_ms` (so 0 is always expired); missing means no deadline | | |
@@ -52,11 +57,17 @@ before execution are `error` frames naming the command id, each meaning "not exe
 
 | File | What it does | Runs on |
 |---|---|---|
-| `agentruntime_edge/core.py` | The protocol core: declarations (with delivery and durability), capability document and its checks, hello/welcome (epoch, generation, limits), the command receive path (epoch, deadline, dedupe, replay protection, latest-wins, journal reservation, stages), recheck answers, outbox sending (window, buckets, acks, resends), state (plain and history), desired state, storage health, timers, backoff and the reconnect hint. No network I/O: it is given a `send(text)` function and fed frames. | MicroPython and CPython |
+| `agentruntime_edge/core.py` | The protocol core: declarations (with delivery and durability), capability document and its checks, hello/welcome (epoch, generation, limits, heartbeat), the command receive path (epoch, deadline, dedupe, replay protection, latest-wins, journal reservation, stages), recheck answers, outbox sending (window, buckets, acks, resends), state (plain and history), desired state, storage health, the heartbeat and timers, backoff and the reconnect hint, and `MemoryStore`. It works on v2 frames (dicts, or JSON text it builds) and hands them to a codec object; it is given a `send(data)` function and fed messages. No network I/O. | MicroPython and CPython |
 | `agentruntime_edge/journal.py` | The command journal: slots, intent and outcome writes, eviction order, evicted max and high-water mark per generation, retirement | MicroPython and CPython |
 | `agentruntime_edge/outbox.py` | The event outbox: RAM and persistent records, capacity and overflow rules, `emit()` outcomes, drop reports, expiry, acks | MicroPython and CPython |
-| `agentruntime_edge/store.py` | `FileStore` (one file per record in a directory, written as a temporary file plus a rename) and `MemoryStore` | MicroPython and CPython |
-| `agentruntime_edge/ws.py` | A minimal RFC 6455 client on asyncio streams: the opening handshake with the `Authorization` header, masked text frames, ping/pong and close, fragment reassembly, a receive cap | MicroPython and CPython |
+| `agentruntime_edge/store.py` | `FileStore` (one file per record in a directory, written as a temporary file plus a rename). Loaded only with a store path or a `FileStore` | MicroPython and CPython |
+| `agentruntime_edge/ws.py` | A minimal RFC 6455 client on asyncio streams: the opening handshake with the `Authorization` header, masked text and binary frames, ping/pong and close, fragment reassembly, a receive cap | MicroPython and CPython |
+| `agentruntime_edge/codec_compact.py` | The compact codec, the parts a board needs: frame header, CBOR subset, dynamic (text-keyed) values, the wire table, the session (generation, boot, seq to command key), the code tables, and the frame layouts a board sends (hello, ack, stage, outcome, error, event, drop report, state, sleep, health) and receives (welcome, command, recheck, journal_ack, event_ack, desired, close, error). `Compact` is the codec object the core uses | MicroPython and CPython |
+| `agentruntime_edge/codec_typed.py` | Typed values of a profile: CBOR maps keyed by field number and the fixed positional encoding. Loaded only with a profile | MicroPython and CPython |
+| `agentruntime_edge/codec_compact_peer.py` | The opposite directions (the relay's side) and map frames (OTA, rekey, MCP). Loaded on first use: by the tests, `tests/compact_relay.py`, or a map frame | MicroPython and CPython |
+| `agentruntime_edge/codec_json.py` | The JSON codec (v2 text frames). Loaded only with `codec="json"` | MicroPython and CPython |
+| `agentruntime_edge/profile.py` | The profile reference and the check of the declarations against the profile's table. Loaded only with a profile | MicroPython and CPython |
+| `agentruntime_edge/outbox_store.py` | The persistent part of the outbox: loading records from earlier boots, writing persistent records and drop reports. Loaded only with a persistent store | MicroPython and CPython |
 | `agentruntime_edge/tls.py` | The two pinned roots, the SSL context (`CERT_REQUIRED`), the clock check and `ntptime` | MicroPython and CPython |
 | `agentruntime_edge/edge.py` | `Edge`: one asyncio task per connection attempt, with a reader, a writer and a 50 ms service loop for commands, desired state, state and timers | MicroPython and CPython |
 
@@ -71,6 +82,37 @@ before execution are `error` frames naming the command id, each meaning "not exe
   reported), a dict (reported as the state) or `False` (not applied, nothing reported).
 - **Revoked.** `run()` returns. Call `set_key()` with a new key and `run()` again.
 - **Oversize incoming messages** are skipped (read and dropped) without closing the connection.
+
+## The compact codec in this port
+
+- **One core, two codecs.** The core builds v2 frames as before (dicts for small frames, JSON text for acks and outbox
+  records) and passes them to the codec: `codec_json.JSON` sends text, `codec_compact.Compact` turns the v2 frame
+  into a compact frame (JSON text is parsed first). Incoming frames are decoded into the same v2 dicts. Handlers,
+  events and state never see the codec.
+- **Command keys.** A compact command carries `ck` (the first 8 bytes of SHA-256 of the command id), not the id. The
+  board uses its 16 hex characters as the command's id everywhere: the RAM answer window, the journal, dedupe and
+  rechecks. Answers name the attempt by `seq`; the codec keeps the last 48 seq to key pairs (and their resource and
+  command numbers) across reconnects, so an answer sent after a reconnect still finds its seq. A board that switches
+  codec between boots does not find journal entries written under the other codec (the ids differ).
+- **Dynamic numbering** (no profile): resources in declaration order from 0, commands and events from 1 in the order
+  declared. MicroPython dicts do not keep insertion order, so `capability_document()` writes the commands and events
+  objects as text in declaration order: the relay numbers them from the document's key order.
+- **Records.** Event, drop report and history state ids carry generation and boot only when they differ from the
+  session's (generation from the welcome, boot from the hello). A record without `age_ms` or `ts` (after a restart)
+  is sent with "time unknown"; `age_ms: 0` sends no time field.
+- **Typed checks.** With a profile, a payload or state is test-encoded when it is kept (refused `invalid_payload` /
+  `invalid_state`), and a handler result after the handler runs (answered `failed`, `invalid_result`). Args that do
+  not decode under the profile reach the core as an invalid value, so the command is answered `invalid_args` after
+  the usual epoch, deadline and dedupe checks (the relay's codec refuses such a frame instead).
+- **Frames the codec cannot read** are logged and skipped, as invalid JSON is. A text message on a compact session
+  (or binary on a JSON one) is skipped too.
+- **Where the spec and the Go codec differ, this port follows the Go codec**: ack and outcome carry `u8 res, u8 cmd`
+  after `seq`; the error text is a `str8`; error codes 48-50 (`hello_timeout`, `json_too_deep`,
+  `invalid_state_history`) exist; the hello tail has keys 11 (`device.ota`) and 12 (other device fields) and hello
+  flag bit 6 (clock set) is never set; a welcome tail carries only key 1 (`mcp_frame_bytes`, when not 65536); an empty
+  object in a CBOR-encoded typed value is no bytes (no required-field check); undeclared result keys are allowed only
+  when the result encoding is CBOR; a fixed-encoding `float32` reads back as its shortest decimal; `ttl_ms` is
+  clamped to 65,535; an unknown close reason is sent as `protocol_error`.
 
 ## Reliability (protocol 2) in this port
 
@@ -112,6 +154,13 @@ before execution are `error` frames naming the command id, each meaning "not exe
 
 ## MicroPython specifics found while building
 
+- MicroPython dicts do not keep insertion order (checked on the 1.24.1 unix port): anything whose order is on the
+  wire, such as the capability document's commands and events, is written as text.
+- A package `__init__.py` with a module-level `__getattr__` (used here to load `FileStore` on first use) is asked
+  for every name in `from agentruntime_edge import tls` before MicroPython imports the submodule; it must import the
+  submodule itself, or the import fails. CPython imports the submodule after an `AttributeError`.
+- Code loaded from `.mpy` files lives on the heap; frozen code does not. On the 64-bit unix port the compact codec's
+  module takes about 37 KB of heap from `.mpy` and about 8 KB frozen (see the README's Memory section).
 - `SSLContext.load_verify_locations(cadata=…)` takes one DER certificate per call. The unix port refuses PEM
   (`invalid cert`; tested on 1.24.1), and the Pico W build uses the same mbedTLS configuration without a PEM parser,
   so the roots are stored as base64 and loaded one by one; `Edge(cadata=…)` accepts PEM and converts it.
@@ -127,7 +176,7 @@ before execution are `error` frames naming the command id, each meaning "not exe
 ## Testing a change
 
 ```sh
-scripts/run-tests.sh                                   # unit tests, CPython and the unix port
+scripts/run-tests.sh                                   # unit tests and golden vectors, CPython and the unix port
 scripts/run-conformance.sh                             # the base checks on the unix port (ws://)
 TLS=1 scripts/run-conformance.sh                       # the same over wss:// with a throwaway localhost certificate
 RELIABILITY=1 scripts/run-conformance.sh               # the reliability checks RC1-RC10 (add TLS=1 for wss://)

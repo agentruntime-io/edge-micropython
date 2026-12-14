@@ -90,6 +90,7 @@ def cmd(cid, seq, epoch=1, journal=False, command="set", args=None, ttl=10000, *
 
 
 def make(store=None, slots=16, ready=True, epoch=1, generation=1, runs=None, **kw):
+    kw.setdefault("codec", "json")
     e = Core("are_ep_test", store=store, journal_slots=slots, **kw)
     r = e.device("dev")
     calls = runs if runs is not None else []
@@ -219,7 +220,9 @@ def test_journal_stages_ack_and_replay_after_restart():
     d = new_dir()
     e, r, box, calls = make(store=d)
     h = e._hello()
-    dev = json.loads(h)["device"]
+    hj = json.loads(h)
+    assert hj["heartbeat_s"] == 0 and hj["max_rx"] == 16384  # the router's default heartbeat; JSON: the receive cap
+    dev = hj["device"]
     assert dev["features"] == ["journal", "outbox"] and dev["journal"]["slots"] == 16 and len(dev["journal"]["id"]) == 8
     assert dev["outbox"] == {"ram": 32, "persistent": 64} and dev["boot"] == 1
     e._on_text(cmd("j1", 1, journal=True, command="dispense"))

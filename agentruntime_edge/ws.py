@@ -1,8 +1,9 @@
 # AgentRuntime Edge for MicroPython - a minimal WebSocket client (RFC 6455) on asyncio streams.
 # SPDX-License-Identifier: MIT
 #
-# Client side only: the opening handshake with extra request headers (Authorization), masked text frames, ping/pong
-# and close control frames, fragment reassembly and a receive size cap. Runs on MicroPython and CPython asyncio.
+# Client side only: the opening handshake with extra request headers (Authorization), masked text and binary frames,
+# ping/pong and close control frames, fragment reassembly and a receive size cap. Runs on MicroPython and CPython
+# asyncio.
 import asyncio
 import binascii
 import socket  # noqa: F401 - asyncio.open_connection() imports socket on every call; already loaded, that is a
@@ -146,12 +147,19 @@ class WebSocket:
         """Queues one text message (written by the connection's writer task). Returns False when closed."""
         return self._write(encode_frame(OP_TEXT, text.encode() if isinstance(text, str) else text))
 
+    def send(self, data):
+        """Queues one message: a text message for str (JSON frames), a binary message for bytes (compact frames)."""
+        if isinstance(data, str):
+            return self._write(encode_frame(OP_TEXT, data.encode()))
+        return self._write(encode_frame(OP_BINARY, data))
+
     async def drain(self):
         await self.w.drain()
 
     async def recv(self):
-        """Returns the next text message as str, or None for a message that was skipped (binary, not UTF-8, or over
-        max_size). Answers pings. Raises ClosedError when the connection ends."""
+        """Returns the next message: a text message as str, a binary message as bytes, or None for a message that
+        was skipped (text that is not UTF-8, or over max_size). Answers pings. Raises ClosedError when the connection
+        ends."""
         r = self.r
         parts = []
         total = 0
@@ -202,10 +210,11 @@ class WebSocket:
         if skipping:
             self.dropped += 1
             return None
-        if msg_op != OP_TEXT:
-            return None
+        data = parts[0] if len(parts) == 1 else b"".join(parts)
+        if msg_op == OP_BINARY:
+            return bytes(data)
         try:
-            return (parts[0] if len(parts) == 1 else b"".join(parts)).decode()
+            return data.decode()
         except Exception:
             return None
 
