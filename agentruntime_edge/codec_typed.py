@@ -422,13 +422,23 @@ def profile_table(t):
     return out
 
 
-def check(codec, kind, res, name, value):
+def check(core, kind, res, name, value):
     """"" when a command result ("r"), event payload ("e") or state ("s") fits the profile's types, else why not."""
     try:
-        i, r = codec._num(res)
+        r = None
+        for x in core._ptable or ():
+            if x and x.key == res:
+                r = x
+        if r is None:
+            return "not numbered: %s" % res
         k = "s"
         if kind != "s":
-            k = (kind, codec._num(0, r._commands if kind == "r" else r._events, name))
+            items = r._commands if kind == "r" else r._events
+            i = 0
+            for j in range(len(items)):
+                if items[j] and items[j].name == name:
+                    i = j + 1
+            k = (kind, i)
         encode_typed(bytearray(), r.specs.get(k), value if value is not None else {})
         return ""
     except (FrameError, KeyError, TypeError, ValueError) as e:

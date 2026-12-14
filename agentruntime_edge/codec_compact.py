@@ -185,43 +185,36 @@ def read(b, p=0, d=0, j=False, one=True):
 
 
 class Compact:
-    """The compact codec for the protocol core. Frames go out as binary WebSocket messages.
-
-    res: the numbering, a list by resource index of objects with key, _commands and _events (items with a name, in id
-    order from 1) and, with a profile, specs (codec_typed). gen and boot: the session's generation (from the welcome)
-    and boot (from the hello); record ids of another generation or boot carry them."""
+    """The compact codec for the protocol core. Frames go out as binary WebSocket messages. It keeps no state (each
+    attribute costs heap): the core k passes itself. The codec reads k._gen and k._boot (the session's generation,
+    from the welcome, and boot, from the hello: record ids of another generation or boot carry them) and the
+    numbering: k._ptable with a profile (codec_typed), else k._resources (keys, _commands and _events with names, ids
+    from 1 in declaration order)."""
 
     binary = True
 
-    def __init__(self):
-        self.res = None
-        self.gen = 0
-        self.boot = 0
-
-    def hello(self, d, caps):
-        if caps is not None:
-            d["capabilities"] = caps
-        return self.encode(d)
-
-    def _num(self, key, items=None, name=None):
-        # (resource index, resource) of key, or with items: the 1-based id of name in that list (0: none).
-        if items is not None:
-            for i in range(len(items)):
-                if items[i] and items[i].name == name:
-                    return i + 1
-            return 0
-        r = self.res or ()
-        for i in range(len(r)):
-            if r[i] and r[i].key == key:
-                return i, r[i]
-        raise FrameError("not numbered: %s" % key)
-
-    def encode(self, m):
+    def encode(self, m, k):
         """One v2 frame (a dict, or JSON text) as a compact frame (a bytearray)."""
         if isinstance(m, str):
             from json import loads
 
             m = loads(m)
+        res = getattr(k, "_ptable", None) or k._resources
+        gen = k._gen
+        boot = k._boot
+
+        def num(key, items=None, name=None):
+            # (resource index, resource) of key, or with items: the 1-based id of name in that list (0: none).
+            if items is not None:
+                for i in range(len(items)):
+                    if items[i] and items[i].name == name:
+                        return i + 1
+                return 0
+            for i in range(len(res)):
+                if res[i] and res[i].key == key:
+                    return i, res[i]
+            raise FrameError("not numbered: %s" % key)
+
         t = m["type"]
         b = bytearray(3)
         pk = struct.pack
@@ -240,8 +233,8 @@ class Compact:
                 ri, ci, r = 255, 255, None
                 if m.get("resource") is not None:
                     try:
-                        ri, r = self._num(m["resource"])
-                        ci = self._num(0, r._commands, m.get("command")) or 255
+                        ri, r = num(m["resource"])
+                        ci = num(0, r._commands, m.get("command")) or 255
                     except FrameError:
                         pass
                 b.append(ri)
@@ -280,7 +273,7 @@ class Compact:
             if len(p) == 3 and all(x.isdigit() and len(x) <= 10 for x in p):
                 g, bt = int(p[0]), int(p[1])
                 b[4] = 2
-                b.append(0 if g == self.gen and bt == self.boot else 1)
+                b.append(0 if g == gen and bt == boot else 1)
                 if b[-1]:
                     b.extend(pk(">II", g, bt))
                 b.extend(pk(">I", int(p[2])))
@@ -298,7 +291,7 @@ class Compact:
                 b.append(len(e))
                 b.extend(e)
         elif t == "event" or t == "events_dropped" or t == "state":
-            ri, r = self._num(m["resource"])
+            ri, r = num(m["resource"])
             b.append(0)
             fl = 0
             if t == "state":
@@ -312,14 +305,14 @@ class Compact:
                     rid = m["id"]
             else:
                 op = 0x20 if t == "event" else 0x22
-                ei = self._num(0, r._events, m.get("event"))
+                ei = num(0, r._events, m.get("event"))
                 if not ei:
                     raise FrameError("not numbered: %s" % m.get("event"))
                 rid = m["id"]
             if rid is not None:  # a record id: hseq, with generation and boot when they are not the session's
                 p = rid.split(".")
                 g, bt, h = int(p[0]), int(p[1]), int(p[2])
-                if g != self.gen or bt != self.boot:
+                if g != gen or bt != boot:
                     fl |= 1
                     b.extend(pk(">II", g, bt))
                 b.extend(pk(">I", h))
@@ -364,10 +357,9 @@ class Compact:
             caps = m.get("capabilities")
             if (prof is None) == (caps is None):
                 raise FrameError("bad hello")
-            self.boot = dev.get("boot") or 0
             b.extend(pk(">BBHHII", 1, (1 if prof is not None else 2) | (4 if "journal" in fe else 0) | (
                 8 if "outbox" in fe else 0) | (16 if "rekey" in fe else 0) | (32 if "ota" in fe else 0),
-                m.get("heartbeat_s") or 0, m.get("max_rx") or 0, self.boot, dev.get("generation") or 0))
+                m.get("heartbeat_s") or 0, m.get("max_rx") or 0, dev.get("boot") or 0, dev.get("generation") or 0))
             if prof is not None:
                 from binascii import unhexlify
 
@@ -421,7 +413,7 @@ class Compact:
         b[2] = n & 0xFF
         return b
 
-    def decode(self, f, log):
+    def decode(self, f, log, k):
         """One compact frame as its v2 frame (a dict); None (logged) when it cannot be read; False when its length
         is wrong (the connection must close: spec 3.1)."""
         if len(f) < 3:
@@ -439,7 +431,7 @@ class Compact:
         from binascii import hexlify
 
         o = {"v": 2}
-        res = self.res or ()
+        res = getattr(k, "_ptable", None) or k._resources
         try:
             if op == 3 or op == 4:
                 if len(b):
@@ -470,7 +462,7 @@ class Compact:
                 if fl & 2:
                     o["order"] = "latest"
             elif op == 0x21:
-                g, bt, p = self.gen, self.boot, 1
+                g, bt, p = k._gen, k._boot, 1
                 if b[0] & 1:
                     g, bt = up(">II", b, 1)
                     p = 9
@@ -491,7 +483,6 @@ class Compact:
             elif op == 0x02 or op == 0x14:
                 if op == 0x02:
                     ep, g, hb, q, fl = up(">IIHHB", b, 0)
-                    self.gen = g
                     lim = {"mcp_frame_bytes": 65536}
                     for i in range(5):
                         lim[("events_per_s", "event_burst", "replay_per_s", "replay_burst", "event_window")[i]] = (
@@ -580,7 +571,7 @@ class Compact:
                     o["seq"] = up(">I", b, p)[0]
                     p += 4
                 if fl & 2:
-                    g, bt = self.gen, self.boot
+                    g, bt = k._gen, k._boot
                     if b[p] & 1:
                         g, bt = up(">II", b, p + 1)
                         p += 8

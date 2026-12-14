@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Runs the conformance server from an edge-arduino checkout (conformance/, Go) against this library on the MicroPython
 # unix port: no hardware needed.
-#   scripts/run-conformance.sh                    # quick run (about a minute)
+#   scripts/run-conformance.sh                    # the checklist, once per codec (JSON v2, then compact)
+#   COMPACT=1 scripts/run-conformance.sh          # the codec checks C1-C11 (server -compact), once per codec
+#   RELIABILITY=1 scripts/run-conformance.sh      # the reliability checks RC1-RC10, once per codec
+#   CODEC=json scripts/run-conformance.sh         # one codec only (json or compact; default both)
 #   scripts/run-conformance.sh -soak 1h           # extra flags go to the server (the full run before a release)
-#   RELIABILITY=1 scripts/run-conformance.sh      # the reliability checks RC1-RC10 (server -reliability, client
-#                                                 # tests/reliability_client.py --store build/rel-store, started
-#                                                 # again after every exit other than 0, like a board booting)
+# A server with -client (edge-arduino with the compact codec checks) starts the client itself for every pass, adding
+# --codec and the pass's flags (--compact-checks, --profile N, --max-rx N, --reliability --store DIR), and starts it
+# again after every exit other than 0, like a board booting. With an older server (no -client) the script starts the
+# client itself, in JSON: the checklist, or RELIABILITY=1 (tests/reliability_client.py --store build/rel-store).
 # Settings (environment):
 #   EDGE_ARDUINO     edge-arduino checkout (default: ../edge-arduino; clone https://github.com/agentruntime-io/edge-arduino)
 #   CONFORMANCE_BIN  a prebuilt conformance server binary instead (then Go is not needed)
@@ -37,6 +41,29 @@ fi
 
 SERVER_ARGS=(-quick -addr "127.0.0.1:$PORT")
 [ -n "${RELIABILITY:-}" ] && SERVER_ARGS+=(-reliability)
+[ -n "${COMPACT:-}" ] && SERVER_ARGS+=(-compact)
+
+HELP="$("$SERVER" -h 2>&1 || true)"
+if [[ "$HELP" == *"-client"* ]]; then
+  # The server starts the client (one command line, split on spaces) for every pass. The reliability device keeps
+  # its store where the server says; tests/conformance_client.py runs tests/reliability_client.py for --reliability.
+  CODEC="${CODEC:-both}"
+  SERVER_ARGS+=(-codec "$CODEC")
+  : > "$ROOT/build/client.log"
+  set +e
+  (cd "$ROOT" && "$SERVER" "${SERVER_ARGS[@]}" "${SERVER_TLS[@]}" \
+    -client "$MICROPYTHON tests/conformance_client.py ${CLIENT_ARGS[*]} --seconds 3000" \
+    -client-log "$ROOT/build/client.log" "$@") > "$ROOT/build/conformance.log" 2>&1
+  CODE=$?
+  set -e
+  pkill -f "tests/conformance_client.py" 2>/dev/null || true
+  pkill -f "tests/reliability_client.py" 2>/dev/null || true
+  cat "$ROOT/build/conformance.log"
+  echo "(client log: build/client.log)"
+  exit $CODE
+fi
+
+# An older server: start the client here (JSON only).
 "$SERVER" "${SERVER_ARGS[@]}" "${SERVER_TLS[@]}" "$@" > "$ROOT/build/conformance.log" 2>&1 &
 SRV=$!
 sleep 1

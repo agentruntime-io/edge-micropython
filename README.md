@@ -43,8 +43,8 @@ mpremote mip install github:agentruntime-io/edge-micropython@v0.2.0
 This puts the package `agentruntime_edge` in `/lib`. It needs nothing else: `asyncio`, `ssl`, `ntptime` and
 `hashlib` are built into the ESP32 and Pico W firmware. Modules that a board does not need are loaded only when
 used: the journal, the file store and the persistent outbox (only with a store), the JSON codec (only with
-`codec="json"`), typed values and the profile checks (only with a profile), and the relay's side of the codec (never
-on a board).
+`codec="json"`), and typed values and the profile checks (only with a profile). The package holds only the
+board's half of the compact codec; the relay's half, used by the tests, is `tests/relaycodec.py`.
 
 On a board short of RAM, compiling the source at import may run out of memory. Freeze the package into the firmware
 ([Frozen firmware](#frozen-firmware)), or use the precompiled package:
@@ -280,52 +280,66 @@ ESP32 or Pico W firmware was built.
 
 Measured on the 64-bit MicroPython 1.24.1 unix port with `tests/heap_check.py`: `gc.mem_alloc()` after
 `import asyncio, gc`, then after `from agentruntime_edge import Edge`, then after the demo device (one resource,
-one command, one event, state, `store=False`) is connected. 64-bit builds use more heap than an ESP32 or a Pico W,
-so compare the rows with each other rather than with a board's free heap.
+one command, one event, state, `store=False`) is connected to `tests/compact_relay.py` (the same local relay for both
+codecs). 64-bit builds use more heap than an ESP32 or a Pico W, so compare the rows with each other rather than with
+a board's free heap.
 
-| Package loaded from | 0.2.0, JSON | this version, JSON | this version, compact |
+| Package loaded from: import / connected | 0.2.0, JSON | this version, JSON | this version, compact |
 |---|---|---|---|
-| `.py` source: import / connected | 77.5 KB / 90.0 KB | 74.1 KB / 88.7 KB | 74.1 KB / 117.7 KB |
-| `.mpy` files: import / connected | 70.4 KB / 82.8 KB | 66.8 KB / 81.2 KB | 66.8 KB / 117.3 KB |
-| frozen into the firmware: import / connected | 18.2 KB / 30.6 KB | 16.8 KB / 30.4 KB | 16.8 KB / 37.8 KB |
+| `.py` source | 77.5 / 89.8 KB | 75.5 / 89.8 KB | 75.5 / 103.8 KB |
+| `.mpy` files (mpy-cross 1.24.1) | 70.4 / 82.6 KB | 68.1 / 82.1 KB | 68.1 / 103.7 KB |
+| `.mpy` files, `mpy-cross -O3` | 68.4 / 80.5 KB | 66.2 / 80.2 KB | 66.2 / 101.3 KB |
+| frozen into the firmware | 18.2 / 30.4 KB | 16.9 / 30.3 KB | 16.9 / 30.2 KB |
 
-The compact codec's code costs about 36 KB of heap when loaded from `.mpy` files and about 7 KB when frozen; the
-frames it sends and receives are five to ten times smaller than JSON. On a board short of RAM, freeze the package.
+**Frozen, compact costs no more heap than JSON.** The compact codec keeps no per-session state and is a handful of
+functions, so frozen it costs about what the JSON codec does. **From `.py` or `.mpy` files it costs about 21 KB
+more**: MicroPython copies a module's bytecode into the heap when it loads it from the file system, and the JSON
+codec's work is done by the built-in `json` module, which takes no heap. On a board short of RAM, freeze the package
+([Frozen firmware](#frozen-firmware)); MicroPython 1.25 and later can also run `.mpy` files from flash through ROMFS
+on ports that support it (not tried here). The frames themselves are five to ten times smaller than JSON.
 
 ## Conformance server
 
 The conformance server lives in the Arduino library's repository
 ([`conformance/`](https://github.com/agentruntime-io/edge-arduino/tree/main/conformance), Go). It plays the platform on
-your desk and runs the checks of the compatibility checklist, and in `-reliability` mode the reliability checks
-RC1-RC10 (journal, outbox, epoch, deadlines, drain). It speaks JSON for now, so the test clients use
-`codec="json"` (`--codec compact` is there for when the server's compact mode exists). To run it against this
-library on the MicroPython unix port, with both repositories side by side:
+your desk: the checks of the compatibility checklist, with `-compact` the codec checks C1-C11, and with
+`-reliability` the reliability checks RC1-RC10 (journal, outbox, epoch, deadlines, drain). A server with the compact
+codec runs each group once per codec and starts the client itself for every pass, adding the pass's flags
+(`--codec`, `--compact-checks`, `--profile N`, `--profile-hash`, `--max-rx`, `--reliability --store DIR`);
+`tests/conformance_client.py` takes all of them. To run it against this library on the MicroPython unix port, with
+both repositories side by side:
 
 ```sh
 git clone https://github.com/agentruntime-io/edge-arduino ../edge-arduino
-scripts/run-conformance.sh                       # quick run, about a minute (needs Go and micropython on PATH)
-MICROPYTHON=python3 scripts/run-conformance.sh   # the same on CPython
-RELIABILITY=1 scripts/run-conformance.sh         # the reliability checks RC1-RC10, about 5 minutes; TLS=1 for wss://
+scripts/run-conformance.sh                       # the checklist, JSON then compact (needs Go and micropython on PATH)
+COMPACT=1 scripts/run-conformance.sh             # the codec checks C1-C11, both codecs, about 10 minutes
+RELIABILITY=1 scripts/run-conformance.sh         # the reliability checks RC1-RC10, both codecs, about 10 minutes
+CODEC=json scripts/run-conformance.sh            # one codec only; MICROPYTHON=python3 to run on CPython; TLS=1 for wss://
 ```
 
-To test a board against it: `go run . -quick -addr 0.0.0.0:8787` in `conformance/`, then set `TEST_SERVER` in the
-example to your computer's address (the example then uses `codec="json"`).
+With an older server (no `-client` flag) the script starts the client itself, in JSON.
 
-`tests/compact_relay.py` is a minimal local relay for the compact codec (no key check, no schema checks), for trying
-compact sessions over a real socket: `python3 tests/compact_relay.py --command`, then
-`micropython tests/conformance_client.py --port 8793 --codec compact`. The key `are_ep_conformance_localtest` is a fixed test value for the local server
-only; it is not an AgentRuntime key and works nowhere else. Type `b` and Enter in the REPL console for the burst.
+To test a board against it: `go run . -quick -addr 0.0.0.0:8787` in `conformance/`, then set `TEST_SERVER` in the
+example to your computer's address (the example then uses `codec="json"`). The key `are_ep_conformance_localtest` is
+a fixed test value for the local server only; it is not an AgentRuntime key and works nowhere else. Type `b` and
+Enter in the REPL console for the burst.
+
+`tests/compact_relay.py` is a minimal local relay for either codec (no key check, no schema checks), for trying a
+session over a real socket: `python3 tests/compact_relay.py --command`, then
+`micropython tests/conformance_client.py --port 8793 --codec compact`.
 
 ## Tests
 
 ```sh
 scripts/run-tests.sh            # unit tests (codec and golden vectors, core in both codecs, journal, outbox,
                                 # WebSocket framing) on CPython and the unix port
-scripts/run-conformance.sh      # the library over real sockets against the conformance server (JSON)
+scripts/run-conformance.sh      # the library over real sockets against the conformance server
 ```
 
-The golden vectors in `tests/vectors/compact_frames.json` come from agentruntime-mcp-go (`relay/edgecodec`); the codec
-must encode each frame's JSON to exactly its bytes and decode them back.
+The golden vectors in `tests/vectors/compact_frames.json` come from agentruntime-mcp-go (`relay/edgecodec`): the
+library's codec must encode each frame a board sends to exactly its bytes and decode each frame it receives, and
+`tests/relaycodec.py` (the relay's side) must do both for every frame. `tests/conformance/profile_901.json` and
+`profile_902.json` are the conformance server's test profiles.
 
 To build the unix port: clone [micropython](https://github.com/micropython/micropython) at v1.24.1 or newer, then
 `make -C mpy-cross && make -C ports/unix submodules && make -C ports/unix`.
@@ -336,9 +350,9 @@ To build the unix port: clone [micropython](https://github.com/micropython/micro
   asyncio on those ports, `ntptime` at boot, littlefs behaviour on a power cut during a write, and the example's pins
   and button are untested. See [Memory](#memory) for the unix-port figures; a full journal and outbox (16 + 32 + 64
   records, default sizes) take about 25 KB more.
-- The compact codec has been checked against the golden vectors and in sessions with a local relay (unit tests and
-  `tests/compact_relay.py`), not against the conformance server (no compact mode yet) or the live router. Frozen
-  firmware was built only for the unix port.
+- The compact codec has been checked against the golden vectors, the conformance server (checklist, C1-C11 and
+  RC1-RC10 in both codecs) and a local relay, not against the live router. Frozen firmware was built only for the
+  unix port.
 - The full one-hour conformance soak, the one-hour reliability outage (`-outage 1h`; the quick run uses 2 minutes),
   and the live validation case against `router.agentruntime.io` with a real endpoint, have not been run.
 - `sleep()` and `idle()` (sleepy devices) are not in this library.

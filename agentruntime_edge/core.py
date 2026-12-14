@@ -797,20 +797,17 @@ class Core:
         return self._resources  # the compact codec reads key, _commands and _events (names) in declaration order
 
     def _changed(self):
-        # A declaration changed: the document and the numbering are made again when next needed.
+        # A declaration changed: the document (and a profile's numbering) are made again when next needed.
         self._doc = None
-        if self._codec.binary:
-            self._codec.res = None
+        if self._profile is not None:
+            self._ptable = None
 
     def _wire(self, force=False):
-        c = self._codec
-        if c.binary and (force or c.res is None):
-            t = self._wire_table()
-            if self._profile is not None:
-                from .codec_typed import profile_table
+        # The compact codec numbers with the declarations themselves (dynamic) or with _ptable (a profile).
+        if self._codec.binary and self._profile is not None and (force or getattr(self, "_ptable", None) is None):
+            from .codec_typed import profile_table
 
-                t = profile_table(t)
-            c.res = t
+            self._ptable = profile_table(self._table)
 
     def _check(self, kind, res, name, value):
         """"" when a result ("r"), payload ("e") or state ("s") fits the profile's types (always in dynamic mode
@@ -823,7 +820,7 @@ class Core:
             return str(e) or "no wire table"
         from .codec_typed import check
 
-        return check(self._codec, kind, res, name, value)
+        return check(self, kind, res, name, value)
 
     def validate(self):
         """Checks the declarations against the platform's rules. Returns "" when valid, else the first problem.
@@ -1088,10 +1085,16 @@ class Core:
         dev["storage"] = self.storage_health()
         d = {"v": PROTOCOL_VERSION, "type": "hello", "fw": self._fw, "heartbeat_s": self._heartbeat_s,
              "max_rx": self._max_rx, "device": dev}
+        caps = None
         if self._profile is not None:
             d["profile"] = self._profile
-            return self._codec.hello(d, None)
-        return self._codec.hello(d, self.capability_document())
+        else:
+            caps = self.capability_document()
+        if self._codec.binary:
+            if caps is not None:
+                d["capabilities"] = caps
+            return self._codec.encode(d, self)
+        return self._codec.hello(d, caps)
 
     def _on_open(self, tx):
         """The WebSocket is open: send hello."""
@@ -1217,7 +1220,7 @@ class Core:
         if isinstance(msg, str) == c.binary:
             self._logf("%s message on a %s session ignored", "text" if c.binary else "binary", self.codec)
             return
-        d = c.decode(msg, self._logf)
+        d = c.decode(msg, self._logf, self)
         if d is False:  # a compact frame whose length is wrong: the stream cannot be trusted (spec 3.1)
             self._logf("compact frame with a wrong length; closing")
             self._send({"v": PROTOCOL_VERSION, "type": "error", "code": "invalid_frame", "message": ""})
@@ -1484,13 +1487,6 @@ class Core:
             a["status"] = "failed"
             a["error"] = str(e) or "failed"
         self._running = None
-        if a["status"] == "done":
-            bad = self._check("r", r.key, name, a["result"])
-            if bad:
-                self._logf("result of %s does not fit the profile: %s", name, bad)
-                del a["result"]
-                a["status"] = "failed"
-                a["error"] = "invalid_result"
         if jt:
             self._fault(6, d)
         try:
@@ -1507,6 +1503,14 @@ class Core:
             a.pop("result", None)
             a["result_truncated"] = True
             frame = dumps(a)
+        elif a["status"] == "done":
+            bad = self._check("r", r.key, name, a["result"])
+            if bad:
+                self._logf("result of %s does not fit the profile: %s", name, bad)
+                del a["result"]
+                a["status"] = "failed"
+                a["error"] = "invalid_result"
+                frame = dumps(a)
         if jt:
             done = a["status"] == "done"
             recorded = j.write_outcome(slot, "d" if done else "f", dumps(full) if done else None,
@@ -1784,7 +1788,7 @@ class Core:
         if self._phase not in (_HELLO, _READY) or self._tx is None:
             return False
         try:
-            data = self._codec.encode(frame)
+            data = self._codec.encode(frame, self)
         except Exception as e:
             self._logf("frame not sent: %s", e)
             return False

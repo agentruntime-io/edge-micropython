@@ -90,16 +90,32 @@ class _Res:
         self._events = [_Named(n) for n in evs]
 
 
+class _Core:
+    # What the device codec reads from the core: the session's generation and boot, and the numbering.
+    def __init__(self, kind):
+        self._gen = 1
+        self._boot = 1
+        if kind == "profile":
+            self._ptable = ct.profile_table(PROFILE)
+        self._resources = [_Res(x["key"], list(x.get("commands") or {}), list(x.get("events") or {}))
+                           for x in CAPS["resources"]]
+
+
+class _Dev:
+    # The library's own (device-side) codec bound to a session like the vectors': generation 1, boot 1.
+    def __init__(self, kind):
+        self.c = dc.Compact()
+        self.k = _Core(kind)
+
+    def encode(self, m):
+        return self.c.encode(m, self.k)
+
+    def decode(self, f, log):
+        return self.c.decode(f, log, self.k)
+
+
 def device(kind):
-    """The library's own (device-side) codec with the vectors' session: generation 1, boot 1."""
-    d = dc.Compact()
-    if kind == "profile":
-        d.res = ct.profile_table(PROFILE)
-    else:
-        d.res = [_Res(x["key"], list(x.get("commands") or {}), list(x.get("events") or {})) for x in CAPS["resources"]]
-    d.gen = 1
-    d.boot = 1
-    return d
+    return _Dev(kind)
 
 
 def as_core(js):

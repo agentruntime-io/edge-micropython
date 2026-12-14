@@ -12,19 +12,16 @@ class JSON:
 
     binary = False
 
-    def set_table(self, t):
-        pass  # JSON frames carry names
-
     def hello(self, d, caps):
         t = dumps(d)
         if caps is None:
             return t
         return t[:-1] + ',"capabilities":' + caps + "}"
 
-    def encode(self, frame):
+    def encode(self, frame, k=None):
         return frame if isinstance(frame, str) else dumps(frame)
 
-    def decode(self, text, log):
+    def decode(self, text, log, k=None):
         """The frame as a dict, or None (logged) when it is not a v2 JSON frame."""
         if len(text) > MAX_FRAME_BYTES:
             log("frame over 64 KB ignored")
@@ -40,6 +37,3 @@ class JSON:
         if not isinstance(d, dict) or d.get("v") != PROTOCOL_VERSION:
             return None
         return d
-
-    def check(self, kind, res, name, value):
-        return ""

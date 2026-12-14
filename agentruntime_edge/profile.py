@@ -56,7 +56,7 @@ def check_profile(core):
         try:
             from .codec_typed import profile_table
 
-            core._codec.res = profile_table(t)
+            core._ptable = profile_table(t)
         except Exception as e:
             return "the profile's table is malformed: %s" % e
     return ""
